@@ -90,6 +90,11 @@ tags, and then generate with `hack/update-toc.sh`.
   - [Non-Goals](#non-goals)
 - [Proposal](#proposal)
   - [Pod scheduling signature](#pod-scheduling-signature)
+  - [Cluster-state signature](#cluster-state-signature)
+    - [Signing Cluster State](#signing-cluster-state)
+    - [PodTopologySpread](#podtopologyspread)
+    - [InterPodAffinity](#interpodaffinity)
+      - [Affinity Label Key Index](#affinity-label-key-index)
   - [Batching mechanism](#batching-mechanism)
     - [GetNodeHint](#getnodehint)
     - [StoreScheduleResults](#storescheduleresults)
@@ -98,10 +103,6 @@ tags, and then generate with `hack/update-toc.sh`.
     - [Rescoring the Last Chosen Node](#rescoring-the-last-chosen-node)
     - [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)
     - [NormalizeScore on a Subset](#normalizescore-on-a-subset)
-  - [Batch compatibility checks](#batch-compatibility-checks)
-    - [Building and Applying Checks](#building-and-applying-checks)
-    - [PodTopologySpread](#podtopologyspread)
-    - [InterPodAffinity](#interpodaffinity)
   - [Notes/Constraints/Caveats (Optional)](#notesconstraintscaveats-optional)
   - [Risks and Mitigations](#risks-and-mitigations)
     - [Plugins need to keep signatures up to date](#plugins-need-to-keep-signatures-up-to-date)
@@ -111,10 +112,12 @@ tags, and then generate with `hack/update-toc.sh`.
     - [Rescore mixes scores from different cluster states](#rescore-mixes-scores-from-different-cluster-states)
     - [Memory overhead from raw score caching](#memory-overhead-from-raw-score-caching)
     - [Batching under the default configuration](#batching-under-the-default-configuration)
-    - [Batch checks capture cluster state when the batch is created](#batch-checks-capture-cluster-state-when-the-batch-is-created)
+    - [Cluster state can change between signing and scoring](#cluster-state-can-change-between-signing-and-scoring)
+    - [Affinity label key index must match the cluster](#affinity-label-key-index-must-match-the-cluster)
     - [Incremental PreScore updates must match a fresh PreScore](#incremental-prescore-updates-must-match-a-fresh-prescore)
 - [Design Details](#design-details)
   - [Pod signature](#pod-signature)
+  - [Cluster-state signature per plugin](#cluster-state-signature-per-plugin)
   - [Test Plan](#test-plan)
       - [Prerequisite testing updates](#prerequisite-testing-updates)
       - [Unit tests](#unit-tests)
@@ -137,7 +140,8 @@ tags, and then generate with `hack/update-toc.sh`.
 - [Alternatives](#alternatives)
   - [Comparison with Equivalence Cache (circa 2018)](#comparison-with-equivalence-cache-circa-2018)
   - [New Rescore Extension Point](#new-rescore-extension-point)
-  - [Cluster State in the Signature](#cluster-state-in-the-signature)
+  - [Cluster State in the Pod Signature](#cluster-state-in-the-pod-signature)
+  - [Batch Compatibility Checks](#batch-compatibility-checks)
 - [Future work](#future-work)
 - [Infrastructure Needed (Optional)](#infrastructure-needed-optional)
 <!-- /toc -->
@@ -192,6 +196,9 @@ scheduling. To implement this mechanism we propose the following additions:
 
  - **Pod scheduling signature:** A signature that captures the properties of a pod that impact
    scoring and feasibility.
+ - **Cluster-state signature:** A second signature that lets pods be batched when a plugin's
+   treatment of them depends on cluster state, which a signature computed at queue time can't
+   capture. It is computed against the current cluster state whenever pods are compared.
  - **Batching mechanism:** A mechanism to reuse the scheduling output from one pod to provide node
    hints for multiple subsequent pods with matching scheduling signatures.
  - **Opportunistic batching:** Transparent inclusion of the batching mechanism in the scheduler to
@@ -199,9 +206,6 @@ scheduling. To implement this mechanism we propose the following additions:
  - **Rescoring:** An extension to the batching mechanism that removes the one-pod-per-node
    limitation: when the last chosen node is still feasible, it is rescored in-place rather than
    flushing the batch.
- - **Batch compatibility checks:** An extension that lets pods be batched when a plugin's treatment
-   of them depends on cluster state, which a signature computed at queue time can't capture.
-   Plugins capture the relevant facts when a batch is created and check later pods against them.
 
 ## Motivation
 
@@ -245,9 +249,9 @@ Finally, under the default scheduler configuration, batching does not apply to a
 - **`InterPodAffinity`** signs all pod labels, so pods with a unique label each, such as indexed
   Job pods, never share a signature.
 
-Batch compatibility checks solve this: instead of including cluster state in the signature or making
-the pod unsignable, a plugin captures the relevant facts when a batch is created and verifies that
-each later pod is compatible with them.
+The cluster-state signature solves this: instead of including cluster state in the pod signature or
+making the pod unsignable, a plugin signs the cluster facts that decide how it treats the pod, such
+as which Services select it, against the current cluster state.
 
 [kubernetes/kubernetes#137707]: https://github.com/kubernetes/kubernetes/issues/137707
 [kubernetes/kubernetes#144245]: https://github.com/kubernetes/kubernetes/issues/144245
@@ -284,15 +288,16 @@ The batching mechanism is applied transparently to simple cases in the schedulin
 cached sorted node list from a previous cycle to provide node hints for subsequent identical pods.
 More complex integrations are left to future work.
 
-The proposal covers four components: pod scheduling signature, batching mechanism, rescoring and
-batch compatibility checks.
+The proposal covers four components: pod scheduling signature, cluster-state signature, batching
+mechanism and rescoring.
 
 ### Pod scheduling signature
 
 The pod scheduling signature identifies pods that are equivalent from a scheduling perspective. It
 captures the pod attributes that plugins use for filtering and scoring, so pods with the same
-signature look the same to every plugin. The signature is derived from the pod alone and computed
-when the pod is queued. Assigning a pod to a node must not make other nodes feasible. This is the
+signature look the same to every plugin, apart from what depends on cluster state (see
+[Cluster-state signature](#cluster-state-signature)). The signature is derived from the pod alone
+and computed when the pod is queued. Assigning a pod to a node must not make other nodes feasible. This is the
 invariant that allows cached results to be reused.
 
 Pods for which a plugin can't guarantee this receive a nil signature and fall back to the standard
@@ -339,16 +344,115 @@ type SignPlugin interface {
 }
 ```
 
-Some plugins' decisions also depend on cluster state that can change while the pod waits in the
-queue, so it can't be part of the signature. When a batch is created, these plugins capture the
-relevant state and store it with the batch, and every later pod with the same signature is
-validated against it. Two pods that share a signature and pass the batch's checks receive identical
-scores and feasibility results for any given set of nodes. See
-[Batch compatibility checks](#batch-compatibility-checks) for details.
+### Cluster-state signature
+
+For some plugins, whether two pods are treated the same also depends on other objects in the
+cluster, which can change while the pods wait in the queue. The comparison is therefore split in
+two, as discussed in [kubernetes/kubernetes#142726]:
+
+- **Pod signature:** derived from the pod alone, computed when the pod is queued, and cached with
+  it.
+- **Cluster-state signature:** derived from the cluster facts that decide how a plugin treats the
+  pod, computed against the current cluster state whenever pods are compared, and never cached with
+  the pod.
+
+Two pods share a batch only if both signatures are equal, byte for byte. Such pods receive
+identical scores and feasibility results for any given set of nodes.
+L
+[kubernetes/kubernetes#142726]: https://github.com/kubernetes/kubernetes/issues/142726
+
+#### Signing Cluster State
+
+Plugins whose treatment of a pod depends on cluster state implement `ClusterStateSignPlugin`. All
+other sign plugins only implement `SignPod`. The framework merges the fragments of all such plugins
+into one cluster-state signature, as it does for the pod signature. If any plugin can't sign the
+pod, the pod can't be batched.
+
+The cluster-state signature must be cheap: no walk over all nodes or pods.
+
+```go
+// ClusterStateSignPlugin is implemented by sign plugins whose treatment of a pod also depends on
+// cluster state, such as which Services select it or which label keys existing pods' affinity
+// terms use. Two pods are interchangeable only if both their pod signatures and their cluster-state
+// signatures are equal.
+type ClusterStateSignPlugin interface {
+	fwk.SignPlugin
+	// SignClusterState returns the cluster facts that decide how the plugin treats pod, read from
+	// the scheduler's snapshot and listers at the time of the call. Results are only comparable
+	// when computed against the same cluster state, so they must not be cached with the pod. It
+	// must be cheap: no walks over all nodes or pods. A non-success status means the pod can't be
+	// compared with others.
+	SignClusterState(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status)
+}
+```
+
+#### PodTopologySpread
+
+`PodTopologySpread` spreads pods by counting matching pods in each topology domain. A pod's
+constraints come either from its spec or, if it has none, from the configured default constraints.
+The defaults apply only to pods that a `Service` or workload controller selects, and match pods with
+a selector built from those objects.
+
+- **Signature:** pods with a `DoNotSchedule` constraint are unsignable, because a placement can make
+  nodes outside the cached list feasible. A pod's own `ScheduleAnyway` constraints are part of the
+  signature. Default constraints are not: they are the same for every pod, and whether they apply
+  depends on which `Service` or workload controller selects the pod.
+- **Cluster-state signature:**
+  - If the pod has its own constraints, or no defaults are configured, there is nothing to sign.
+  - Otherwise the plugin signs the default selector built from the Services and workload
+    controllers that select the pod, or an empty selector if nothing selects it. Pods get the same
+    default constraints exactly when they get the same selector.
+  - If the default constraints apply and any of them is `DoNotSchedule`, the pod is unsignable.
+  - Building the selector lists the Services in the pod's namespace, the same work `PreScore` does
+    without batching. No index is needed.
+- **Batch creation:** a Service can change between signing the first pod and its `PreScore`. The
+  plugin refuses to start a batch if the selector its `PreScore` used differs from the current one,
+  so the batch's spread counts always match its signature.
+- **Placements:** when constraints apply, each placement changes the counts of its topology domain,
+  and with them the scores of every node in it. The plugin's PreScore extension keeps the counts up
+  to date, and the batch rescores the cached nodes (see
+  [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
+
+#### InterPodAffinity
+
+`InterPodAffinity` scores and filters a pod by two kinds of rules: the pod's own affinity terms,
+and the terms of existing pods that match the pod's labels.
+
+- **Signature:** pods with their own `PodAffinity` or `PodAntiAffinity` rules are unsignable. For
+  other pods, only existing pods' terms matter, and which labels those terms refer to is cluster
+  state, so the pod's labels are not part of the signature.
+- **Cluster-state signature:** the pod's values on the label keys that existing pods' terms
+  select on, counting only terms that can apply to the pod's namespace. The keys come from the
+  [affinity label key index](#affinity-label-key-index). A key the pod doesn't have is signed as
+  absent. Labels that no term refers to, such as a per-pod index, don't affect batching. When
+  `IgnorePreferredTermsOfExistingPods` is set, existing pods' terms only affect `Filter`, which
+  checks every hinted node again, so there is nothing to sign. If the scheduler's snapshot has no
+  index, the pod is unsignable rather than signed by walking pods.
+- **Placements:** a batch pod has no terms of its own, so placing it doesn't change the scores of
+  other nodes for the next pod. No rescoring of other cached nodes is needed.
+
+##### Affinity Label Key Index
+
+Finding the label keys by walking every pod with affinity terms, for every pod, would cost the O(N)
+that batching removes. The scheduler cache therefore keeps an index of them:
+
+- **Contents:** for each label key used by an existing pod's affinity or anti-affinity term,
+  required or preferred, the number of such terms. Only keys are kept, not values or operators.
+- **Namespaces:** keys are kept per namespace the term applies to: the namespaces listed in the
+  term, or the pod's own namespace if none are listed. Terms with a namespace selector apply to any
+  namespace, since resolving the selector would need the namespaces' labels. A pod is signed on
+  the keys of its own namespace plus those of terms with a namespace selector, so a key used only
+  in one namespace doesn't split batches in others.
+- **Maintenance:** the counts are updated when pods are added to or removed from the cache,
+  including assumed and forgotten pods, the same way the cache already counts PVC references. The
+  snapshot copies the index only when a key appears or disappears, and keeps it up to date for pods
+  assumed and forgotten during a PodGroup cycle.
+
+Signing a pod then costs O(keys) instead of a walk over pods.
 
 ### Batching mechanism
 
-The second component of this KEP is a batching mechanism. The batching mechanism provides two main
+The third component of this KEP is a batching mechanism. The batching mechanism provides two main
 operations that are invoked during the scheduling cycle:
 
  * **GetNodeHint:** Returns a node hint for a pod with a valid signature by validating that cached
@@ -371,8 +475,9 @@ current pod by checking:
 2. **Signature match:** The pod's signature must exactly match the cached signature.
 3. **Cache freshness:** The cached data must be sufficiently recent to avoid relying on stale
    scheduling decisions.
-4. **Batch compatibility checks:** The pod must pass every check built when the batch was
-   created (see [Batch compatibility checks](#batch-compatibility-checks)).
+4. **Cluster-state signature match:** The pod's cluster-state signature, computed now, must
+   exactly match the one computed for the batch's first pod (see
+   [Cluster-state signature](#cluster-state-signature)).
 5. **Last chosen node feasibility check:** Filter plugins are run against the node chosen in the
    previous cycle, to decide whether it stays in the cached list:
    - **Infeasible:** The node cannot host another pod from the batch (one-pod-per-node case),
@@ -416,8 +521,9 @@ Then it determines whether to store new batch state:
   - The pod's signature
   - The sorted list of remaining feasible nodes and their raw scores per plugin
   - Creation timestamp (for the expiration check)
-  - The batch compatibility checks, built from the pod and its cycle state. The pod's placement is
-    passed to the checks that are PreScore extensions, if any.
+  - The pod's cluster-state signature. If it can't be computed, no batch is stored.
+  - The [PreScore extensions](#rescoring-other-cached-nodes), built from the pod's cycle state. The
+    pod's placement is passed to them.
 - If the pod has no signature or no remaining nodes, no batch state is stored.
 
 The batch state is kept in memory only and is constrained to a short-lived validity window to
@@ -504,10 +610,31 @@ re-run the plugin's `PreScore` in every cycle, since the snapshot already contai
 `PodTopologySpread`'s `PreScore` counts matching pods on every node in the cluster, so every batched
 pod would pay an O(N) pass, the cost that batching removes.
 
-Instead, the plugin's batch check keeps a copy of its PreScore state, which covers all cached nodes,
-and updates it as batch pods are placed (see
-[Building and Applying Checks](#building-and-applying-checks)), at O(1) per placement. Rescoring
-still adds an O(M) `Score` pass per such plugin to every cycle.
+Instead, when a batch is created, the plugin hands the batch a PreScore extension that holds a copy
+of its PreScore state, which covers all cached nodes, and updates it as batch pods are placed, at
+O(1) per placement. Rescoring still adds an O(M) `Score` pass per such plugin to every cycle.
+
+```go
+// BatchPreScorePlugin is implemented by sign plugins whose scores on nodes other than the chosen
+// one change when a batch pod is placed.
+type BatchPreScorePlugin interface {
+	fwk.SignPlugin
+	// NewBatchPreScoreExtension is called when a batch is created, after the batch's first pod was
+	// filtered and scored, with that pod and its cycle state. It returns ok=false if the pod must
+	// not start a batch, and a nil extension if none is needed.
+	NewBatchPreScoreExtension(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (ext BatchPreScoreExtension, ok bool)
+}
+
+// BatchPreScoreExtension holds a batch's copy of one plugin's PreScore state.
+type BatchPreScoreExtension interface {
+	// AddPod is called when a batch pod was assigned to node, including the pod that created the
+	// batch.
+	AddPod(ctx context.Context, placed *v1.Pod, node fwk.NodeInfo)
+	// WritePreScoreState writes the up-to-date PreScore state into state, where the plugin's Score
+	// and NormalizeScore read it.
+	WritePreScoreState(state fwk.CycleState)
+}
+```
 
 The up-to-date PreScore state assumes that every batch pod is still placed. If a placement is
 undone before the next pod is scheduled, the batch is flushed.
@@ -525,119 +652,6 @@ changes is rescored, and `NormalizeScore` sees the same set of nodes with the sa
 The only source of divergence is cache staleness: if cluster state has changed since the initial
 full pipeline run, cached raw scores that weren't rescored may be slightly out of date. This is
 bounded by the 500ms `maxBatchAge` expiry (see [Risks and Mitigations](#risks-and-mitigations)).
-
-### Batch compatibility checks
-
-Whether some plugins treat two pods the same depends on cluster state as well as on the pods.
-`PodTopologySpread` applies its default constraints only to pods that a Service or workload
-controller selects, and `InterPodAffinity` only looks at the label keys that existing pods' affinity
-rules use. The comparison is therefore split in two, as discussed in [kubernetes/kubernetes#142726]:
-
-- **Signature:** derived from the pod alone, computed when the pod is queued, and cached with it.
-- **Batch checks:** derived from cluster state when a batch is created, stored with the batch state,
-  and discarded with it.
-
-Two pods share a batch only if their signatures are equal and the later pod passes every check.
-
-[kubernetes/kubernetes#142726]: https://github.com/kubernetes/kubernetes/issues/142726
-
-#### Building and Applying Checks
-
-When `StoreScheduleResults` creates a batch, each plugin that implements
-`BatchCompatibilityPlugin` returns a check built from the batch's first pod, returns none, or
-refuses to let the pod start a batch. `GetNodeHint` runs the checks for every later pod and flushes
-the batch if any fails. The plugin decides how its check establishes compatibility. The in-tree
-checks take one of two forms:
-
-- **Capture:** the cluster fact is captured once, when the batch is created, and later pods are
-  compared against it (`InterPodAffinity`). This is cheaper per pod, but changes made during the
-  batch are not seen (see
-  [Risks and Mitigations](#batch-checks-capture-cluster-state-when-the-batch-is-created)).
-- **Recompute:** the cluster facts are recomputed for each later pod and compared with the first
-  pod's (`PodTopologySpread`). This sees the current cluster state, at the cost of repeating the
-  computation for every pod.
-
-Checks must be cheap and reject a pod when they can't establish compatibility.
-
-The interfaces are internal to kube-scheduler while their shape settles; out-of-tree plugins whose
-decisions depend on cluster state must refuse to sign such pods.
-
-```go
-// BatchCompatibilityPlugin is implemented by sign plugins whose treatment of a pod depends on
-// cluster state that a pod-only signature can't capture.
-type BatchCompatibilityPlugin interface {
-	fwk.SignPlugin
-	// NewBatchCheck is called when a batch is created, with the batch's first pod and its cycle
-	// state. It returns ok=false if the pod must not start a batch. With ok=true, a nil check means
-	// none is needed; otherwise every later pod must pass it.
-	NewBatchCheck(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (check BatchCheck, ok bool)
-}
-
-// BatchCheck validates a later pod against the batch's first pod.
-type BatchCheck interface {
-	// Compatible is called for each later pod with an equal signature, after its PreFilter. It
-	// must be cheap and return false when it can't establish compatibility.
-	Compatible(ctx context.Context, state fwk.CycleState, pod *v1.Pod) bool
-}
-```
-
-The check of a plugin whose score for a node depends on pods on other nodes also implements
-`BatchPreScoreExtension` (see [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)):
-
-```go
-// BatchPreScoreExtension is a batch check whose plugin's scores on nodes other than the chosen one
-// change when a batch pod is placed. It owns a copy of the plugin's PreScore state, taken when the
-// batch is created, and keeps it up to date as batch pods are placed.
-type BatchPreScoreExtension interface {
-	BatchCheck
-	// AddPod is called when a batch pod was assigned to node, including the pod that created the
-	// batch.
-	AddPod(ctx context.Context, placed *v1.Pod, node fwk.NodeInfo)
-	// WritePreScoreState writes the up-to-date PreScore state into state, where the plugin's Score
-	// and NormalizeScore read it.
-	WritePreScoreState(state fwk.CycleState)
-}
-```
-
-#### PodTopologySpread
-
-`PodTopologySpread` spreads pods by counting matching pods in each topology domain. A pod's
-constraints come either from its spec or, if it has none, from the configured default constraints.
-The defaults apply only to pods that a `Service` or workload controller selects, and match pods with
-a selector built from those objects.
-
-- **Signature:** pods with a `DoNotSchedule` constraint are unsignable, because a placement can make
-  nodes outside the cached list feasible. A pod's own `ScheduleAnyway` constraints are part of the
-  signature. Default constraints are not: they are the same for every pod, and whether they apply
-  depends on which `Service` or workload controller selects the pod.
-- **Batch creation:** the plugin builds the check from how it treated the batch's first pod:
-  - If the pod has its own constraints, they are part of the signature, so there is nothing else to
-    compare.
-  - If no constraints apply, because the pod has none and nothing selects it, later pods must not be
-    selected either. If no defaults are configured, no check is needed.
-  - If default constraints apply, later pods must get the same default selector. If any of them is
-    `DoNotSchedule`, the pod can't start a batch.
-- **Placements:** when constraints apply, each placement changes the counts of its topology domain,
-  and with them the scores of every node in it. The check keeps the counts up to date, and the batch
-  rescores the cached nodes (see [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
-
-#### InterPodAffinity
-
-`InterPodAffinity` scores and filters a pod by two kinds of rules: the pod's own affinity terms,
-and the terms of existing pods that match the pod's labels.
-
-- **Signature:** pods with their own `PodAffinity` or `PodAntiAffinity` rules are unsignable. For
-  other pods, only existing pods' terms matter, and which labels those terms refer to is cluster
-  state, so the pod's labels are not part of the signature.
-- **Batch creation:** the check collects the label keys that existing pods' terms use, counting only
-  terms that can apply to the pod's namespace, and stores the first pod's values on those keys.
-  Collecting the keys walks every existing pod with affinity terms, so it is done once per batch
-  rather than for every pod. Later pods must have the same values. Labels that no term refers to,
-  such as a per-pod index, don't affect batching. When `IgnorePreferredTermsOfExistingPods` is set,
-  existing pods' terms only affect `Filter`, which checks every hinted node again, so no check is
-  needed.
-- **Placements:** a batch pod has no terms of its own, so placing it doesn't change the scores of
-  other nodes for the next pod. No rescoring of other cached nodes is needed.
 
 ### Notes/Constraints/Caveats (Optional)
 
@@ -659,7 +673,7 @@ additional interface complexity is not justified at this stage.
 
 By limiting the supported feature set, batching may not apply to all workloads. This is mitigated by
 targeting simple patterns first and providing a clear expansion path via the signing
-mechanism and batch compatibility checks, which already extend batching to the default scheduler
+mechanism and the cluster-state signature, which already extend batching to the default scheduler
 configuration.
 
 #### No prior production history
@@ -708,22 +722,49 @@ A batch that rescores other cached nodes also holds a copy of the plugin's PreSc
 
 #### Batching under the default configuration
 
-Before batch compatibility checks, no pod was batched under the default scheduler configuration.
-With them, most pods become eligible, including inside PodGroup cycles, so the batching code paths
+Before the cluster-state signature, no pod was batched under the default scheduler configuration.
+With it, most pods become eligible, including inside PodGroup cycles, so the batching code paths
 run far more often under the same `OpportunisticBatching` feature gate.
 
 This is mitigated by tests that compare placements with batching enabled and disabled, for pods
 scheduled one by one and in PodGroup cycles, and by the existing metrics and the feature gate.
 
-#### Batch checks capture cluster state when the batch is created
+#### Cluster state can change between signing and scoring
 
-Capture checks, and the PreScore state that the batch keeps up to date, reflect the cluster when the
-batch is created: for example, which label keys existing pods' affinity rules use, or how many
-matching pods each topology domain has. Changes made outside the batch, such as a pod bound by
-another scheduler, or an earlier batch pod that fails to bind, are not seen until the next batch.
+The cluster-state signature is computed against the current cluster state, but a batch reuses
+results computed when it was created. Two gaps remain:
+
+- **Between signing and `PreScore`:** a cluster change, such as a Service created in between, can
+  leave a pod's cluster-state signature and its scores disagreeing. The scheduler already reads
+  `PodTopologySpread`'s default selector twice per cycle without batching, in `PreFilter` and
+  `PreScore`. For the batch's first pod, the plugin refuses to start a batch if the selector
+  changed, so the batch's spread counts always match its signature.
+- **During the batch:** the PreScore state that the batch keeps up to date reflects the cluster when
+  the batch was created, for example how many matching pods each topology domain has. Changes made
+  outside the batch, such as a pod bound by another scheduler, or an earlier batch pod that fails to
+  bind, are not seen until the next batch.
 
 This is the same kind of staleness as for the cached scores. It only affects scores, since the
 hinted node is always filtered again, and it is bounded by the same 500ms `maxBatchAge` expiry.
+
+#### Affinity label key index must match the cluster
+
+The [affinity label key index](#affinity-label-key-index) is new state in the scheduler cache. If
+its counts drift from the pods in the cache, a key that is still counted after its last term is
+gone only splits batches. A key that is missing while a term still uses it is worse: pods that the
+term treats differently could share a batch, and get the scores of the batch's first pod.
+
+This is mitigated by:
+- following the reviewed pattern of PVC reference counting, at the same points in the cache and
+  the snapshot;
+- unit tests that apply random sequences of added, assumed, forgotten, updated and removed pods,
+  including in PodGroup cycles, and require the index to return the same keys as a walk over the
+  pods after every step;
+- `Filter` checking every hinted node again, so a wrong match can only affect scores.
+
+Keeping the index costs a few hundred nanoseconds per pod with affinity terms added to or removed
+from the cache. Scheduler performance tests showed no measurable change in throughput or latency,
+including for workloads where every pod has affinity terms.
 
 #### Incremental PreScore updates must match a fresh PreScore
 
@@ -763,7 +804,7 @@ scheduler. It only needs to be comparable between pods on a given running schedu
  * **ImageLocality:** We use the canonicalized image names from the Volumes as the signature.
  * **InterPodAffinity:** If either the PodAffinity or PodAntiAffinity fields are set, the pod is
    marked unsignable, otherwise it returns an empty signature. The pod's labels on the keys that
-   existing pods' affinity rules use are compared by the plugin's batch check.
+   existing pods' affinity rules use are part of its cluster-state signature.
  * **NodeAffinity:** We use the NodeAffinity and NodeSelector fields, plus any defaults set in
    configuration as the signature.
  * **NodeName:** We use the NodeName field as the signature.
@@ -778,11 +819,31 @@ scheduler. It only needs to be comparable between pods on a given running schedu
  * **PodTopologySpread:** If the pod has a `DoNotSchedule` constraint, we mark the pod unsignable.
    If it only has `ScheduleAnyway` constraints, we use the constraints and the pod's label values on
    their `matchLabelKeys` as the signature. Otherwise it returns an empty signature, and whether
-   default constraints apply is left to the plugin's batch check.
+   default constraints apply is part of its cluster-state signature.
  * **TaintToleration:** We use the Tolerations field as the signature.
  * **VolumeBinding:** Same as NodeVolumeLimits.
  * **VolumeRestrictions:** Same as NodeVolumeLimits.
  * **VolumeZone:** Same as NodeVolumeLimits.
+
+### Cluster-state signature per plugin
+
+The cluster-state signature is computed whenever pods are compared, against the scheduler's snapshot
+and listers at that time, and is never cached with the pod. Only the plugins below implement
+`ClusterStateSignPlugin`; all other plugins contribute nothing to it. If any of them can't sign a
+pod, the pod can't be batched. See [Cluster-state signature](#cluster-state-signature) in the
+Proposal for the design.
+
+ * **InterPodAffinity:** If `IgnorePreferredTermsOfExistingPods` is set, it returns nothing.
+   Otherwise it reads, from the [affinity label key index](#affinity-label-key-index), the label
+   keys that existing pods' affinity and anti-affinity terms select on, counting only terms that
+   can apply to the pod's namespace. It uses the pod's value on each key, or its absence, as the
+   signature. If the snapshot has no index,
+   the pod is marked unsignable.
+ * **PodTopologySpread:** If the pod has its own spread constraints, or no default constraints are
+   configured, it returns nothing. Otherwise it uses the default selector, built from the Services
+   and workload controllers that select the pod, as the signature; an empty selector if nothing
+   selects the pod. If the default constraints apply and any of them is `DoNotSchedule`, the pod is
+   marked unsignable.
 
 ### Test Plan
 
@@ -869,13 +930,18 @@ Rescoring-specific unit tests (will be added to `batching_test.go` and `schedule
 - Sorted list after the hint pop contains the correct remaining nodes.
 - Raw scores are correctly populated by `StoreScheduleResults` after a full pipeline run.
 
-Batch compatibility check unit tests:
-- A refusing plugin prevents the batch, and a failing check or a missing previous pod flushes it.
+Cluster-state signature unit tests:
+- A pod whose cluster state can't be signed, or a plugin that refuses to let it start a batch,
+  prevents the batch; a different cluster-state signature or a missing previous pod flushes it.
+- Signing the same pod twice against the same cluster state gives the same signature.
 - Other cached nodes are rescored on both paths of the last chosen node feasibility check.
-- `PodTopologySpread`: the state after `AddPod` scores nodes the same as a fresh `PreScore`, and
-  checks reject pods once a Service selecting them is created or deleted.
-- `InterPodAffinity`: labels are compared only on keys that existing pods' terms use, respecting the
+- `PodTopologySpread`: the state after `AddPod` scores nodes the same as a fresh `PreScore`; the
+  signature changes once a Service selecting the pods is created or deleted; a batch isn't started
+  if the selector changed since `PreScore`.
+- `InterPodAffinity`: labels are signed only on keys that existing pods' terms use, respecting the
   terms' namespaces.
+- Affinity label key index: after every step of random sequences of cache and snapshot operations,
+  the index returns the same keys as a walk over the pods.
 
 ##### Integration tests
 
@@ -1035,8 +1101,8 @@ in back-to-back releases.
 - Integration perf tests demonstrating improvement for the multi-pod-per-node scenario.
 - `scheduler_batch_rescore_attempts_total` and `scheduler_batch_rescore_duration_seconds` metrics
   exported.
-- Batch compatibility checks for `PodTopologySpread` and `InterPodAffinity`, so that batching works
-  under the default scheduler configuration.
+- Cluster-state signatures for `PodTopologySpread` and `InterPodAffinity`, and the affinity label
+  key index, so that batching works under the default scheduler configuration.
 - Unit tests comparing incrementally updated PreScore state with a fresh `PreScore`, and
   integration tests comparing placements with batching enabled and disabled under the default
   configuration.
@@ -1137,7 +1203,7 @@ automations, so be extremely careful here.
 -->
 
 No, it should not. Batching will improve the performance of some workloads, but should be
-transparent otherwise. With batch compatibility checks, batching also applies under the default
+transparent otherwise. With the cluster-state signature, batching also applies under the default
 scheduler configuration, where placements are expected to match those made without batching.
 
 ###### Can the feature be disabled once it has been enabled (i.e. can we roll back the enablement)?
@@ -1318,8 +1384,9 @@ implementation difficulties, etc.).
 -->
 
 The metrics above show how often pods are batched, and why batches are flushed or not started.
-They don't say which plugin caused it; for batch compatibility checks, the scheduler logs name the
-plugin.
+They don't say which plugin caused it. The scheduler logs name the plugin when a pod can't be signed
+or can't start a batch, but not when two cluster-state signatures differ, since they are compared
+as a whole.
 
 ### Dependencies
 
@@ -1522,7 +1589,7 @@ Major milestones might include:
 - 2025-11-13: Initial version implemented [Kubernetes PR #135231](https://github.com/kubernetes/kubernetes/pull/135231).
 - 2026-02-04: Optimized the implementation by caching the pod signature, thereby removing the computation from the critical scheduling path ([Kubernetes PR #136579](https://github.com/kubernetes/kubernetes/pull/136579)).
 - 2026-04-26: Rescoring extension incorporated into this KEP to support multi-pod-per-node workloads.
-- 2026-11-30: Batch compatibility checks incorporated into this KEP to support batching under the
+- 2026-11-30: Cluster-state signature incorporated into this KEP to support batching under the
   default scheduler configuration ([kubernetes/kubernetes#144245]).
 
 ## Drawbacks
@@ -1654,13 +1721,30 @@ Cons:
 
 This KEP's approach can be cleanly replaced by a dedicated `Rescore` extension point in a future.
 
-### Cluster State in the Signature
+### Cluster State in the Pod Signature
 
-Cluster-dependent facts could be signed when the pod is queued, or in a second signature computed
-at the start of each scheduling cycle. The first goes stale while pods wait in the queue, for
-example when a Service is created. The second has to be recomputed for every pod and compared for
-exact equality. Batch checks are built once per batch, and each plugin decides how later pods are
-compared. The discussion is in [kubernetes/kubernetes#142726].
+Cluster-dependent facts could be signed with the pod signature, when the pod is queued. The
+signature then goes stale while the pod waits in the queue, for example when a Service is created,
+and pods could be batched although they are scheduled differently. The discussion is in
+[kubernetes/kubernetes#142726].
+
+### Batch Compatibility Checks
+
+Instead of a second signature, a plugin could build a check from the batch's first pod when the
+batch is created, capturing the relevant cluster facts once, and validate every later pod against
+it. This avoids an index for `InterPodAffinity`: the label keys are collected once per batch by
+walking the pods with affinity terms.
+
+An earlier version of this KEP took that approach. It was replaced because:
+- Both in-tree plugins compare for exact equality, which a signature expresses directly. A batch
+  reuses the first pod's scores, so it can't use a looser comparison anyway.
+- A check is tied to a batch and its first pod. A signature can be compared by any consumer, for
+  example to compare the pods of two PodGroups before they are scheduled
+  ([kubernetes/kubernetes#142726]).
+- With the [affinity label key index](#affinity-label-key-index), signing every pod costs O(keys),
+  and performance tests showed no measurable cost over the checks.
+- A stateless signing method is a smaller interface to make public for out-of-tree plugins than
+  check objects that live across scheduling cycles.
 
 ## Future work
 
@@ -1680,8 +1764,13 @@ compared. The discussion is in [kubernetes/kubernetes#142726].
   score updates. Plugins would return raw scores for all affected nodes; the framework combines them
   with cached raw scores for unaffected nodes and runs `NormalizeScore` on the full set. See
   [Alternatives](#alternatives) for the full design.
-- **Public batch check interfaces**: Once their shape settles, the batch check interfaces may move
-  to `k8s.io/kube-scheduler/framework` so that out-of-tree plugins can support batching.
+- **Public cluster-state signature interface**: `ClusterStateSignPlugin` is internal to
+  kube-scheduler. Once its shape settles, it may move to `k8s.io/kube-scheduler/framework` so that
+  out-of-tree plugins whose decisions depend on cluster state can support batching.
+- **Service selector key index**: `PodTopologySpread` lists the Services in the pod's namespace to
+  sign it. An index of the label keys that Services select on, per namespace, would make signing
+  O(keys) in namespaces with many Services. It must stay consistent with the Service lister that
+  `PreScore` reads, which the scheduler cache doesn't track today.
 
 ## Infrastructure Needed (Optional)
 
