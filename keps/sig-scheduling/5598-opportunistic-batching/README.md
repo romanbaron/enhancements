@@ -1751,8 +1751,7 @@ An earlier version of this KEP took that approach. It was replaced because:
   ([kubernetes/kubernetes#142726]).
 - With the [affinity label key index](#affinity-label-key-index), signing every pod costs O(keys),
   and performance tests showed no measurable cost over the checks.
-- A stateless signing method is a smaller interface to make public for out-of-tree plugins than
-  check objects that live across scheduling cycles.
+- A stateless signing method is a smaller public interface than stateful check objects.
 
 ## Future work
 
@@ -1772,9 +1771,6 @@ An earlier version of this KEP took that approach. It was replaced because:
   score updates. Plugins would return raw scores for all affected nodes; the framework combines them
   with cached raw scores for unaffected nodes and runs `NormalizeScore` on the full set. See
   [Alternatives](#alternatives) for the full design.
-- **Public cluster-state signature interface**: `ClusterStateSignPlugin` is internal to
-  kube-scheduler. Once its shape settles, it may move to `k8s.io/kube-scheduler/framework` so that
-  out-of-tree plugins whose decisions depend on cluster state can support batching.
 - **Service selector key index**: `PodTopologySpread` lists the Services in the pod's namespace to
   sign it. An index of the label keys that Services select on, per namespace, would make signing
   O(keys) in namespaces with many Services. It must stay consistent with the Service lister that
