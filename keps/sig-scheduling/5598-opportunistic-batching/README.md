@@ -92,9 +92,6 @@ tags, and then generate with `hack/update-toc.sh`.
   - [Pod scheduling signature](#pod-scheduling-signature)
   - [Cluster-state signature](#cluster-state-signature)
     - [Signing Cluster State](#signing-cluster-state)
-    - [PodTopologySpread](#podtopologyspread)
-    - [InterPodAffinity](#interpodaffinity)
-      - [Affinity Label Key Index](#affinity-label-key-index)
   - [Batching mechanism](#batching-mechanism)
     - [GetNodeHint](#getnodehint)
     - [StoreScheduleResults](#storescheduleresults)
@@ -118,6 +115,9 @@ tags, and then generate with `hack/update-toc.sh`.
 - [Design Details](#design-details)
   - [Pod signature](#pod-signature)
   - [Cluster-state signature per plugin](#cluster-state-signature-per-plugin)
+    - [PodTopologySpread](#podtopologyspread)
+    - [InterPodAffinity](#interpodaffinity)
+      - [Affinity Label Key Index](#affinity-label-key-index)
   - [Test Plan](#test-plan)
       - [Prerequisite testing updates](#prerequisite-testing-updates)
       - [Unit tests](#unit-tests)
@@ -388,78 +388,10 @@ type ClusterStateSignPlugin interface {
 }
 ```
 
-#### PodTopologySpread
-
-`PodTopologySpread` spreads pods by counting matching pods in each topology domain. A pod's
-constraints come either from its spec or, if it has none, from the configured default constraints.
-The defaults apply only to pods that a `Service` or workload controller selects, and match pods with
-a selector built from those objects.
-
-- **Pod signature:**
-  - If the pod defines any `DoNotSchedule` constraint, it is unsignable: placing a pod can raise a
-    constraint's global minimum and make nodes outside the cached list feasible.
-  - If the pod defines only `ScheduleAnyway` constraints, the plugin signs those constraints and
-    the pod's label values for their `matchLabelKeys` (plus node affinity, node selector, and
-    tolerations when node inclusion policies honor them).
-  - If the pod defines no constraints, there is nothing pod-specific to sign: configured default
-    constraints are fixed per profile, and whether they apply is captured in the cluster-state
-    signature below.
-- **Cluster-state signature:**
-  - If the pod has its own constraints, or no defaults are configured, the cluster-state signature
-    is empty (the pod's own constraints already carry their full selector in the pod signature, so
-    Services and workload controllers are never consulted).
-  - Otherwise the plugin signs the default selector built from the Services and workload
-    controllers that select the pod, or an empty selector if nothing selects it. Pods get the same
-    default constraints exactly when they get the same selector.
-  - If the default constraints apply and any of them is `DoNotSchedule`, the pod is unsignable.
-  - Building the selector lists the Services in the pod's namespace, the same work `PreScore` does
-    without batching. No index is needed.
-- **Batch creation:** a Service can change between `PreScore` and signing the first pod. The plugin
-  refuses to start a batch if the selector its `PreScore` used (including when `PreScore` skipped
-  because no selector applied at scoring time) differs from the signed selector, so the batch's
-  spread counts always match its signature.
-- **Placements:** when constraints apply, each placement changes the counts of its topology domain,
-  and with them the scores of every node in it. The plugin's PreScore extension keeps the counts up
-  to date, and the batch rescores the cached nodes (see
-  [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
-
-#### InterPodAffinity
-
-`InterPodAffinity` scores and filters a pod by two kinds of rules: the pod's own affinity terms,
-and the terms of existing pods that match the pod's labels.
-
-- **Signature:** pods with their own `PodAffinity` or `PodAntiAffinity` rules are unsignable. For
-  other pods, only existing pods' terms matter, and which labels those terms refer to is cluster
-  state, so the pod's labels are not part of the signature.
-- **Cluster-state signature:** the pod's values on the label keys that existing pods' terms
-  select on, counting only terms that can apply to the pod's namespace. The keys come from the
-  [affinity label key index](#affinity-label-key-index). A key the pod doesn't have is signed as
-  absent. Labels that no term refers to, such as a per-pod index, don't affect batching. Even when
-  `IgnorePreferredTermsOfExistingPods` is set, existing pods' required anti-affinity terms still
-  filter nodes; re-filtering a hinted node cannot restore feasible nodes that were excluded for the
-  batch's first pod, so those keys are still signed. If the scheduler's snapshot has no
-  index, the pod is unsignable rather than signed by walking pods.
-- **Placements:** a batch pod has no terms of its own, so placing it doesn't change the scores of
-  other nodes for the next pod. No rescoring of other cached nodes is needed.
-
-##### Affinity Label Key Index
-
-Finding the label keys by walking every pod with affinity terms, for every pod, would cost the O(N)
-that batching removes. The scheduler cache therefore keeps an index of them:
-
-- **Contents:** for each label key used by an existing pod's affinity or anti-affinity term,
-  required or preferred, the number of such terms. Only keys are kept, not values or operators.
-- **Namespaces:** keys are kept per namespace the term applies to: the namespaces listed in the
-  term, or the pod's own namespace if none are listed. Terms with a namespace selector apply to any
-  namespace, since resolving the selector would need the namespaces' labels. A pod is signed on
-  the keys of its own namespace plus those of terms with a namespace selector, so a key used only
-  in one namespace doesn't split batches in others.
-- **Maintenance:** the counts are updated when pods are added to or removed from the cache,
-  including assumed and forgotten pods, the same way the cache already counts PVC references. The
-  snapshot copies the index only when a key appears or disappears, and keeps it up to date for pods
-  assumed and forgotten during a PodGroup cycle.
-
-Signing a pod then costs O(keys) instead of a walk over pods.
+`PodTopologySpread` and `InterPodAffinity` are the two default-configuration plugins that implement
+`ClusterStateSignPlugin`. Their per-plugin design — pod and cluster-state signatures, batch
+creation, placement rescoring, and the affinity label key index — is detailed under
+[Cluster-state signature per plugin](#cluster-state-signature-per-plugin) in Design Details.
 
 ### Batching mechanism
 
@@ -847,19 +779,80 @@ The cluster-state signature is computed whenever pods are compared, against the 
 and listers at that time, and is never cached with the pod. Only the plugins below implement
 `ClusterStateSignPlugin`; all other plugins contribute nothing to it. If any of them can't sign a
 pod, the pod can't be batched. See [Cluster-state signature](#cluster-state-signature) in the
-Proposal for the design.
+Proposal for the framework interface.
 
- * **InterPodAffinity:** Reads, from the [affinity label key index](#affinity-label-key-index), the
-   label keys that existing pods' affinity and anti-affinity terms select on, counting only terms
-   that can apply to the pod's namespace (including required anti-affinity terms even when
-   `IgnorePreferredTermsOfExistingPods` is set, since they still affect node feasibility). It uses
-   the pod's value on each key, or its absence, as the signature. If the snapshot has no index, the
-   pod is marked unsignable.
- * **PodTopologySpread:** If the pod has its own spread constraints, or no default constraints are
-   configured, it returns nothing. Otherwise it uses the default selector, built from the Services
-   and workload controllers that select the pod, as the signature; an empty selector if nothing
-   selects the pod. If the default constraints apply and any of them is `DoNotSchedule`, the pod is
-   marked unsignable.
+#### PodTopologySpread
+
+`PodTopologySpread` spreads pods by counting matching pods in each topology domain. A pod's
+constraints come either from its spec or, if it has none, from the configured default constraints.
+The defaults apply only to pods that a `Service` or workload controller selects, and match pods with
+a selector built from those objects.
+
+- **Pod signature:**
+  - If the pod defines any `DoNotSchedule` constraint, it is unsignable: placing a pod can raise a
+    constraint's global minimum and make nodes outside the cached list feasible.
+  - If the pod defines only `ScheduleAnyway` constraints, the plugin signs those constraints and
+    the pod's label values for their `matchLabelKeys` (plus node affinity, node selector, and
+    tolerations when node inclusion policies honor them).
+  - If the pod defines no constraints, there is nothing pod-specific to sign: configured default
+    constraints are fixed per profile, and whether they apply is captured in the cluster-state
+    signature below.
+- **Cluster-state signature:**
+  - If the pod has its own constraints, or no defaults are configured, the cluster-state signature
+    is empty (the pod's own constraints already carry their full selector in the pod signature, so
+    Services and workload controllers are never consulted).
+  - Otherwise the plugin signs the default selector built from the Services and workload
+    controllers that select the pod, or an empty selector if nothing selects it. Pods get the same
+    default constraints exactly when they get the same selector.
+  - If the default constraints apply and any of them is `DoNotSchedule`, the pod is unsignable.
+  - Building the selector lists the Services in the pod's namespace, the same work `PreScore` does
+    without batching. No index is needed.
+- **Batch creation:** a Service can change between `PreScore` and signing the first pod. The plugin
+  refuses to start a batch if the selector its `PreScore` used (including when `PreScore` skipped
+  because no selector applied at scoring time) differs from the signed selector, so the batch's
+  spread counts always match its signature.
+- **Placements:** when constraints apply, each placement changes the counts of its topology domain,
+  and with them the scores of every node in it. The plugin's PreScore extension keeps the counts up
+  to date, and the batch rescores the cached nodes (see
+  [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
+
+#### InterPodAffinity
+
+`InterPodAffinity` scores and filters a pod by two kinds of rules: the pod's own affinity terms,
+and the terms of existing pods that match the pod's labels.
+
+- **Signature:** pods with their own `PodAffinity` or `PodAntiAffinity` rules are unsignable. For
+  other pods, only existing pods' terms matter, and which labels those terms refer to is cluster
+  state, so the pod's labels are not part of the signature.
+- **Cluster-state signature:** the pod's values on the label keys that existing pods' terms
+  select on, counting only terms that can apply to the pod's namespace. The keys come from the
+  [affinity label key index](#affinity-label-key-index). A key the pod doesn't have is signed as
+  absent. Labels that no term refers to, such as a per-pod index, don't affect batching. Even when
+  `IgnorePreferredTermsOfExistingPods` is set, existing pods' required anti-affinity terms still
+  filter nodes; re-filtering a hinted node cannot restore feasible nodes that were excluded for the
+  batch's first pod, so those keys are still signed. If the scheduler's snapshot has no
+  index, the pod is unsignable rather than signed by walking pods.
+- **Placements:** a batch pod has no terms of its own, so placing it doesn't change the scores of
+  other nodes for the next pod. No rescoring of other cached nodes is needed.
+
+##### Affinity Label Key Index
+
+Finding the label keys by walking every pod with affinity terms, for every pod, would cost the O(N)
+that batching removes. The scheduler cache therefore keeps an index of them:
+
+- **Contents:** for each label key used by an existing pod's affinity or anti-affinity term,
+  required or preferred, the number of such terms. Only keys are kept, not values or operators.
+- **Namespaces:** keys are kept per namespace the term applies to: the namespaces listed in the
+  term, or the pod's own namespace if none are listed. Terms with a namespace selector apply to any
+  namespace, since resolving the selector would need the namespaces' labels. A pod is signed on
+  the keys of its own namespace plus those of terms with a namespace selector, so a key used only
+  in one namespace doesn't split batches in others.
+- **Maintenance:** the counts are updated when pods are added to or removed from the cache,
+  including assumed and forgotten pods, the same way the cache already counts PVC references. The
+  snapshot copies the index only when a key appears or disappears, and keeps it up to date for pods
+  assumed and forgotten during a PodGroup cycle.
+
+Signing a pod then costs O(keys) instead of a walk over pods.
 
 ### Test Plan
 
