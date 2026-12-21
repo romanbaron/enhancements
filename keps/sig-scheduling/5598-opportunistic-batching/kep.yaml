@@ -11,9 +11,9 @@ reviewers:
   - "@dom4ha"
   - "@helayoty"
   - "@macsko"
-  - "@mm4tt"
   - "@wojtek-t"
 approvers:
+  - "@mm4tt"
   - "@sanposhiho"
 
 # The target maturity stage in the current dev cycle for this KEP.

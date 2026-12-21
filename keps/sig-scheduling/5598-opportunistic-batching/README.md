@@ -297,8 +297,8 @@ The pod scheduling signature identifies pods that are equivalent from a scheduli
 captures the pod attributes that plugins use for filtering and scoring, so pods with the same
 signature look the same to every plugin, apart from what depends on cluster state (see
 [Cluster-state signature](#cluster-state-signature)). The signature is derived from the pod alone
-and computed when the pod is queued. Assigning a pod to a node must not make other nodes feasible. This is the
-invariant that allows cached results to be reused.
+and computed when the pod is queued. Assigning a pod to a node must not make other nodes feasible.
+This is the invariant that allows cached results to be reused.
 
 Pods for which a plugin can't guarantee this receive a nil signature and fall back to the standard
 full-pipeline path.
@@ -356,17 +356,19 @@ two, as discussed in [kubernetes/kubernetes#142726]:
   pod, computed against the current cluster state whenever pods are compared, and never cached with
   the pod.
 
-Two pods share a batch only if both signatures are equal, byte for byte. Such pods receive
-identical scores and feasibility results for any given set of nodes.
-L
+Two pods share a batch only if both signatures are equal, byte for byte. Under the same cluster
+state, such pods receive identical scores and feasibility results for any given set of nodes.
+
 [kubernetes/kubernetes#142726]: https://github.com/kubernetes/kubernetes/issues/142726
 
 #### Signing Cluster State
 
-Plugins whose treatment of a pod depends on cluster state implement `ClusterStateSignPlugin`. All
-other sign plugins only implement `SignPod`. The framework merges the fragments of all such plugins
-into one cluster-state signature, as it does for the pod signature. If any plugin can't sign the
-pod, the pod can't be batched.
+Plugins whose treatment of a pod depends on cluster state implement `ClusterStateSignPlugin`, which
+embeds `SignPlugin`: the framework calls `SignPod` when the pod is queued (for pod-only fields) and
+`SignPodWithClusterState` when pods are compared (for cluster-dependent facts). All other sign
+plugins only implement `SignPlugin`. The framework merges the fragments of all such plugins into
+one cluster-state signature, as it does for the pod signature. If any plugin can't sign the pod, the
+pod can't be batched.
 
 The cluster-state signature must be cheap: no walk over all nodes or pods.
 
@@ -377,12 +379,12 @@ The cluster-state signature must be cheap: no walk over all nodes or pods.
 // signatures are equal.
 type ClusterStateSignPlugin interface {
 	fwk.SignPlugin
-	// SignClusterState returns the cluster facts that decide how the plugin treats pod, read from
-	// the scheduler's snapshot and listers at the time of the call. Results are only comparable
-	// when computed against the same cluster state, so they must not be cached with the pod. It
-	// must be cheap: no walks over all nodes or pods. A non-success status means the pod can't be
-	// compared with others.
-	SignClusterState(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status)
+	// SignPodWithClusterState returns the cluster facts that decide how the plugin treats pod,
+	// read from the scheduler's snapshot and listers at the time of the call. Because cluster
+	// state can change while a pod waits in the queue, results must not be cached on the pod.
+	// It must be cheap: no walks over all nodes or pods. A non-success status means the pod
+	// can't be compared with others.
+	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status)
 }
 ```
 
@@ -393,21 +395,29 @@ constraints come either from its spec or, if it has none, from the configured de
 The defaults apply only to pods that a `Service` or workload controller selects, and match pods with
 a selector built from those objects.
 
-- **Signature:** pods with a `DoNotSchedule` constraint are unsignable, because a placement can make
-  nodes outside the cached list feasible. A pod's own `ScheduleAnyway` constraints are part of the
-  signature. Default constraints are not: they are the same for every pod, and whether they apply
-  depends on which `Service` or workload controller selects the pod.
+- **Pod signature:**
+  - If the pod defines any `DoNotSchedule` constraint, it is unsignable: placing a pod can raise a
+    constraint's global minimum and make nodes outside the cached list feasible.
+  - If the pod defines only `ScheduleAnyway` constraints, the plugin signs those constraints and
+    the pod's label values for their `matchLabelKeys` (plus node affinity, node selector, and
+    tolerations when node inclusion policies honor them).
+  - If the pod defines no constraints, there is nothing pod-specific to sign: configured default
+    constraints are fixed per profile, and whether they apply is captured in the cluster-state
+    signature below.
 - **Cluster-state signature:**
-  - If the pod has its own constraints, or no defaults are configured, there is nothing to sign.
+  - If the pod has its own constraints, or no defaults are configured, the cluster-state signature
+    is empty (the pod's own constraints already carry their full selector in the pod signature, so
+    Services and workload controllers are never consulted).
   - Otherwise the plugin signs the default selector built from the Services and workload
     controllers that select the pod, or an empty selector if nothing selects it. Pods get the same
     default constraints exactly when they get the same selector.
   - If the default constraints apply and any of them is `DoNotSchedule`, the pod is unsignable.
   - Building the selector lists the Services in the pod's namespace, the same work `PreScore` does
     without batching. No index is needed.
-- **Batch creation:** a Service can change between signing the first pod and its `PreScore`. The
-  plugin refuses to start a batch if the selector its `PreScore` used differs from the current one,
-  so the batch's spread counts always match its signature.
+- **Batch creation:** a Service can change between `PreScore` and signing the first pod. The plugin
+  refuses to start a batch if the selector its `PreScore` used (including when `PreScore` skipped
+  because no selector applied at scoring time) differs from the signed selector, so the batch's
+  spread counts always match its signature.
 - **Placements:** when constraints apply, each placement changes the counts of its topology domain,
   and with them the scores of every node in it. The plugin's PreScore extension keeps the counts up
   to date, and the batch rescores the cached nodes (see
@@ -424,9 +434,10 @@ and the terms of existing pods that match the pod's labels.
 - **Cluster-state signature:** the pod's values on the label keys that existing pods' terms
   select on, counting only terms that can apply to the pod's namespace. The keys come from the
   [affinity label key index](#affinity-label-key-index). A key the pod doesn't have is signed as
-  absent. Labels that no term refers to, such as a per-pod index, don't affect batching. When
-  `IgnorePreferredTermsOfExistingPods` is set, existing pods' terms only affect `Filter`, which
-  checks every hinted node again, so there is nothing to sign. If the scheduler's snapshot has no
+  absent. Labels that no term refers to, such as a per-pod index, don't affect batching. Even when
+  `IgnorePreferredTermsOfExistingPods` is set, existing pods' required anti-affinity terms still
+  filter nodes; re-filtering a hinted node cannot restore feasible nodes that were excluded for the
+  batch's first pod, so those keys are still signed. If the scheduler's snapshot has no
   index, the pod is unsignable rather than signed by walking pods.
 - **Placements:** a batch pod has no terms of its own, so placing it doesn't change the scores of
   other nodes for the next pod. No rescoring of other cached nodes is needed.
@@ -737,8 +748,9 @@ results computed when it was created. Two gaps remain:
 - **Between signing and `PreScore`:** a cluster change, such as a Service created in between, can
   leave a pod's cluster-state signature and its scores disagreeing. The scheduler already reads
   `PodTopologySpread`'s default selector twice per cycle without batching, in `PreFilter` and
-  `PreScore`. For the batch's first pod, the plugin refuses to start a batch if the selector
-  changed, so the batch's spread counts always match its signature.
+  `PreScore`. For the batch's first pod, the plugin refuses to start a batch if the selector its
+  `PreScore` used (including when `PreScore` skipped because no selector applied at scoring time)
+  differs from the signed selector, so the batch's spread counts always match its signature.
 - **During the batch:** the PreScore state that the batch keeps up to date reflects the cluster when
   the batch was created, for example how many matching pods each topology domain has. Changes made
   outside the batch, such as a pod bound by another scheduler, or an earlier batch pod that fails to
@@ -760,7 +772,9 @@ This is mitigated by:
 - unit tests that apply random sequences of added, assumed, forgotten, updated and removed pods,
   including in PodGroup cycles, and require the index to return the same keys as a walk over the
   pods after every step;
-- `Filter` checking every hinted node again, so a wrong match can only affect scores.
+- `Filter` checking every hinted node again, so a wrong match can never place a pod on an infeasible
+  node (at worst it affects scores or omits feasible nodes that were filtered out for the batch's
+  first pod).
 
 Keeping the index costs a few hundred nanoseconds per pod with affinity terms added to or removed
 from the cache. Scheduler performance tests showed no measurable change in throughput or latency,
@@ -818,8 +832,10 @@ scheduler. It only needs to be comparable between pods on a given running schedu
    Secret.
  * **PodTopologySpread:** If the pod has a `DoNotSchedule` constraint, we mark the pod unsignable.
    If it only has `ScheduleAnyway` constraints, we use the constraints and the pod's label values on
-   their `matchLabelKeys` as the signature. Otherwise it returns an empty signature, and whether
-   default constraints apply is part of its cluster-state signature.
+   their `matchLabelKeys` as the signature. In both explicit and default-constraint paths, the pod's
+   required node affinity, node selector, and tolerations are also signed (via the shared signer
+   fragments) when node inclusion policies apply; whether default constraints apply is part of its
+   cluster-state signature.
  * **TaintToleration:** We use the Tolerations field as the signature.
  * **VolumeBinding:** Same as NodeVolumeLimits.
  * **VolumeRestrictions:** Same as NodeVolumeLimits.
@@ -833,12 +849,12 @@ and listers at that time, and is never cached with the pod. Only the plugins bel
 pod, the pod can't be batched. See [Cluster-state signature](#cluster-state-signature) in the
 Proposal for the design.
 
- * **InterPodAffinity:** If `IgnorePreferredTermsOfExistingPods` is set, it returns nothing.
-   Otherwise it reads, from the [affinity label key index](#affinity-label-key-index), the label
-   keys that existing pods' affinity and anti-affinity terms select on, counting only terms that
-   can apply to the pod's namespace. It uses the pod's value on each key, or its absence, as the
-   signature. If the snapshot has no index,
-   the pod is marked unsignable.
+ * **InterPodAffinity:** Reads, from the [affinity label key index](#affinity-label-key-index), the
+   label keys that existing pods' affinity and anti-affinity terms select on, counting only terms
+   that can apply to the pod's namespace (including required anti-affinity terms even when
+   `IgnorePreferredTermsOfExistingPods` is set, since they still affect node feasibility). It uses
+   the pod's value on each key, or its absence, as the signature. If the snapshot has no index, the
+   pod is marked unsignable.
  * **PodTopologySpread:** If the pod has its own spread constraints, or no default constraints are
    configured, it returns nothing. Otherwise it uses the default selector, built from the Services
    and workload controllers that select the pod, as the signature; an empty selector if nothing
