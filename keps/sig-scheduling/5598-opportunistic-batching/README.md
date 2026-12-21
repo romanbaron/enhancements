@@ -459,15 +459,14 @@ Then it determines whether to store new batch state:
 - Statistics are recorded (batchedPods counter incremented).
 
 **If no hint was provided or the hint was not used:**
-- If the pod has a valid signature and there are remaining nodes in the sorted list, and no plugin
-  refuses to let the pod start a batch, new batch state is created containing:
-  - The pod's signature
+- If the pod has valid pod and cluster-state signatures, there are remaining nodes in the sorted
+  list, and no plugin refuses to let the pod start a batch, new batch state is created containing:
+  - The pod's signature and cluster-state signature
   - The sorted list of remaining feasible nodes and their raw scores per plugin
   - Creation timestamp (for the expiration check)
-  - The pod's cluster-state signature. If it can't be computed, no batch is stored.
-  - The [PreScore extensions](#rescoring-other-cached-nodes), built from the pod's cycle state. The
-    pod's placement is passed to them.
-- If the pod has no signature or no remaining nodes, no batch state is stored.
+  - Per-plugin incremental PreScore state extracted from the pod's `CycleState` and updated with
+    the pod's placement (see [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes))
+- Otherwise, no batch state is stored.
 
 The batch state is kept in memory only and is constrained to a short-lived validity window to
 prevent stale data from affecting scheduling decisions.
