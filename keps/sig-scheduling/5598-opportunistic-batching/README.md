@@ -389,10 +389,8 @@ type ClusterStateSignPlugin interface {
 ```
 
 `PodTopologySpread` and `InterPodAffinity` are the two default-configuration plugins that implement
-`ClusterStateSignPlugin`. Their per-plugin design is detailed under
-[Cluster-state signature per plugin](#cluster-state-signature-per-plugin) in Design Details,
-covering pod and cluster-state signatures, batch creation, placement rescoring, and the affinity
-label key index.
+`ClusterStateSignPlugin`. See
+[Cluster-state signature per plugin](#cluster-state-signature-per-plugin) in Design Details.
 
 ### Batching mechanism
 
