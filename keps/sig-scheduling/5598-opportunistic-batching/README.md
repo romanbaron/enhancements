@@ -760,12 +760,12 @@ scheduler. It only needs to be comparable between pods on a given running schedu
  * **NodeUnschedulable:** We use the Tolerations field as the signature.
  * **NodeVolumeLimits:** We use all Volume information except from Volumes of type ConfigMap or
    Secret.
- * **PodTopologySpread:** If the pod has a `DoNotSchedule` constraint, we mark the pod unsignable.
-   If it only has `ScheduleAnyway` constraints, we use the constraints and the pod's label values on
-   their `matchLabelKeys` as the signature. In both explicit and default-constraint paths, the pod's
-   required node affinity, node selector, and tolerations are also signed (via the shared signer
-   fragments) when node inclusion policies apply; whether default constraints apply is part of its
-   cluster-state signature.
+ * **PodTopologySpread:** A pod with an explicit `DoNotSchedule` constraint is unsignable. For
+   explicit `ScheduleAnyway` constraints, sign the constraints and, when enabled, the pod's label
+   values for their `matchLabelKeys`. For both explicit and configured default constraints, sign
+   the pod's required node affinity and node selector when any constraint honors affinity, and its
+   tolerations when any constraint honors taints. The cluster-state signature captures the selector
+   that determines whether defaults apply.
  * **TaintToleration:** We use the Tolerations field as the signature.
  * **VolumeBinding:** Same as NodeVolumeLimits.
  * **VolumeRestrictions:** Same as NodeVolumeLimits.
@@ -787,22 +787,23 @@ The defaults apply only to pods that a `Service` or workload controller selects,
 a selector built from those objects.
 
 - **Pod signature:**
-  - If the pod defines any `DoNotSchedule` constraint, it is unsignable: placing a pod can raise a
+  - A pod with any explicit `DoNotSchedule` constraint is unsignable, since placing it can raise a
     constraint's global minimum and make nodes outside the cached list feasible.
-  - If the pod defines only `ScheduleAnyway` constraints, the plugin signs those constraints and
-    the pod's label values for their `matchLabelKeys` (plus node affinity, node selector, and
-    tolerations when node inclusion policies honor them).
-  - If the pod defines no constraints, there is nothing pod-specific to sign: configured default
-    constraints are fixed per profile, and whether they apply is captured in the cluster-state
-    signature below.
+  - For explicit `ScheduleAnyway` constraints, sign the constraints and, when `matchLabelKeys` is
+    enabled, the pod's label values for those keys.
+  - Using the explicit constraints if present, or the configured defaults otherwise, sign the pod's
+    required node affinity and node selector if any constraint honors affinity, and its tolerations
+    if any constraint honors taints (with the node inclusion policy feature disabled, affinity is
+    honored and taints are ignored). For defaults, these pod fields are signed from the profile
+    config even if the defaults end up not applying.
 - **Cluster-state signature:**
-  - If the pod has its own constraints, or no defaults are configured, the cluster-state signature
-    is empty (the pod's own constraints already carry their full selector in the pod signature, so
-    Services and workload controllers are never consulted).
-  - Otherwise the plugin signs the default selector built from the Services and workload
-    controllers that select the pod, or an empty selector if nothing selects it. Pods get the same
-    default constraints exactly when they get the same selector.
-  - If the default constraints apply and any of them is `DoNotSchedule`, the pod is unsignable.
+  - For pods with explicit constraints, or when the profile has no configured defaults, this plugin
+    contributes no cluster-state fragment.
+  - Otherwise, build and sign the default selector from the Services and workload controllers that
+    select the pod (using an empty selector when none applies). Because those objects can change
+    while the pod is queued, this selector is computed at comparison time.
+  - A pod is unsignable if the default selector is non-empty and any configured default constraint
+    is `DoNotSchedule`.
 - **Batch creation:** a Service can change between `PreScore` and signing the first pod. The plugin
   refuses to start a batch if the selector its `PreScore` used (including when `PreScore` skipped
   because no selector applied at scoring time) differs from the signed selector, so the batch's
