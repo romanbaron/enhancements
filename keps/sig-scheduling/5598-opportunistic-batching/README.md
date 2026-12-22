@@ -815,22 +815,24 @@ a selector built from those objects.
 
 #### InterPodAffinity
 
-`InterPodAffinity` scores and filters a pod by two kinds of rules: the pod's own affinity terms,
-and the terms of existing pods that match the pod's labels.
+`InterPodAffinity` evaluates a pod against two sets of rules: its own affinity terms and existing
+pods' terms that match its labels.
 
-- **Signature:** pods with their own `PodAffinity` or `PodAntiAffinity` rules are unsignable. For
-  other pods, only existing pods' terms matter, and which labels those terms refer to is cluster
-  state, so the pod's labels are not part of the signature.
-- **Cluster-state signature:** the pod's values on the label keys that existing pods' terms
-  select on, counting only terms that can apply to the pod's namespace. The keys come from the
-  [affinity label key index](#affinity-label-key-index). A key the pod doesn't have is signed as
-  absent. Labels that no term refers to, such as a per-pod index, don't affect batching. Even when
-  `IgnorePreferredTermsOfExistingPods` is set, existing pods' required anti-affinity terms still
-  filter nodes; re-filtering a hinted node cannot restore feasible nodes that were excluded for the
-  batch's first pod, so those keys are still signed. If the scheduler's snapshot has no
-  index, the pod is unsignable rather than signed by walking pods.
-- **Placements:** a batch pod has no terms of its own, so placing it doesn't change the scores of
-  other nodes for the next pod. No rescoring of other cached nodes is needed.
+- **Pod signature:** pods with their own `PodAffinity` or `PodAntiAffinity` terms are unsignable.
+  For other pods, only existing pods' terms matter, and which label keys those terms read depends
+  on cluster state, so the pod signature is empty.
+- **Cluster-state signature:**
+  - Using the [affinity label key index](#affinity-label-key-index), the plugin signs the pod's
+    values on the label keys referenced by existing pods' terms that can apply to its namespace.
+    Missing keys are signed as absent, and unreferenced labels (such as a per-pod index) are
+    ignored.
+  - Even when `IgnorePreferredTermsOfExistingPods` is enabled, existing pods' required
+    anti-affinity rules still apply, so their label keys are still signed (re-filtering cannot bring
+    back nodes already dropped from the batch).
+  - If the index is missing from the snapshot, the pod is marked unsignable rather than scanning
+    every pod.
+- **Placements:** a batched pod has no affinity terms of its own, so placing it does not affect
+  other nodes' scores for the next pod. No rescoring of other cached nodes is needed.
 
 ##### Affinity Label Key Index
 
