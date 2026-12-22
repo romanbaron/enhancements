@@ -379,19 +379,20 @@ The cluster-state signature must be cheap: no walk over all nodes or pods.
 // signatures are equal.
 type ClusterStateSignPlugin interface {
 	fwk.SignPlugin
-	// SignPodWithClusterState returns the cluster facts that decide how the plugin treats pod,
-	// read from the scheduler's snapshot and listers at the time of the call. Because cluster
-	// state can change while a pod waits in the queue, results must not be cached on the pod.
-	// It must be cheap: no walks over all nodes or pods. A non-success status means the pod
-	// can't be compared with others.
+	// SignPodWithClusterState returns only the cluster-dependent facts that decide how the plugin
+	// treats pod, read from the scheduler's snapshot and listers at the time of the call (it does
+	// not repeat SignPod's fragments). Because cluster state can change while a pod waits in the
+	// queue, results must not be cached on the pod. It must be cheap: no walks over all nodes or
+	// pods. A non-success status means the pod can't be compared with others.
 	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status)
 }
 ```
 
 `PodTopologySpread` and `InterPodAffinity` are the two default-configuration plugins that implement
-`ClusterStateSignPlugin`. Their per-plugin design — pod and cluster-state signatures, batch
-creation, placement rescoring, and the affinity label key index — is detailed under
-[Cluster-state signature per plugin](#cluster-state-signature-per-plugin) in Design Details.
+`ClusterStateSignPlugin`. Their per-plugin design is detailed under
+[Cluster-state signature per plugin](#cluster-state-signature-per-plugin) in Design Details,
+covering pod and cluster-state signatures, batch creation, placement rescoring, and the affinity
+label key index.
 
 ### Batching mechanism
 
@@ -1688,7 +1689,7 @@ eCache.
 A new `Rescore` plugin interface could be introduced, allowing plugins to declare which nodes are
 affected by the most recent placement and provide fresh raw scores for them. The framework then
 combines those with the cached raw scores for unaffected nodes and calls `NormalizeScore` on the
-full cached set — the same normalization flow as in the main pipeline.
+full cached set, using the same normalization flow as in the main pipeline.
 
 ```go
 // RescorePlugin is an optional interface plugins may implement to support
