@@ -91,7 +91,6 @@ tags, and then generate with `hack/update-toc.sh`.
 - [Proposal](#proposal)
   - [Pod scheduling signature](#pod-scheduling-signature)
   - [Cluster-state signature](#cluster-state-signature)
-    - [Signing Cluster State](#signing-cluster-state)
   - [Batching mechanism](#batching-mechanism)
     - [GetNodeHint](#getnodehint)
     - [StoreScheduleResults](#storescheduleresults)
@@ -350,27 +349,22 @@ For some plugins, whether two pods are treated the same also depends on other ob
 cluster, which can change while the pods wait in the queue. The comparison is therefore split in
 two, as discussed in [kubernetes/kubernetes#142726]:
 
-- **Pod signature:** derived from the pod alone, computed when the pod is queued, and cached with
-  it.
+- **Pod signature:** derived from the pod alone, computed by `SignPod` when the pod is queued, and
+  cached with it.
 - **Cluster-state signature:** derived from the cluster facts that decide how a plugin treats the
-  pod, computed against the current cluster state whenever pods are compared, and never cached with
-  the pod.
+  pod, computed by `SignPodWithClusterState` against the current cluster state whenever pods are
+  compared, and never cached with the pod.
 
 Two pods share a batch only if both signatures are equal, byte for byte. Under the same cluster
 state, such pods receive identical scores and feasibility results for any given set of nodes.
 
 [kubernetes/kubernetes#142726]: https://github.com/kubernetes/kubernetes/issues/142726
 
-#### Signing Cluster State
-
 Plugins whose treatment of a pod depends on cluster state implement `ClusterStateSignPlugin`, which
-embeds `SignPlugin`: the framework calls `SignPod` when the pod is queued (for pod-only fields) and
-`SignPodWithClusterState` when pods are compared (for cluster-dependent facts). All other sign
-plugins only implement `SignPlugin`. The framework merges the fragments of all such plugins into
-one cluster-state signature, as it does for the pod signature. If any plugin can't sign the pod, the
-pod can't be batched.
-
-The cluster-state signature must be cheap: no walk over all nodes or pods.
+embeds `SignPlugin`. All other sign plugins only implement `SignPlugin`. The framework merges the
+fragments of all `ClusterStateSignPlugin`s into one cluster-state signature, as it does for the pod
+signature. If any plugin can't sign the pod, the pod can't be batched. The cluster-state signature
+must be cheap: no walk over all nodes or pods.
 
 ```go
 // ClusterStateSignPlugin is implemented by sign plugins whose treatment of a pod also depends on
