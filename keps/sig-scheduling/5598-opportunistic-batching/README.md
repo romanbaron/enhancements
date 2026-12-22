@@ -803,8 +803,6 @@ a selector built from those objects.
     controllers that select the pod, or an empty selector if nothing selects it. Pods get the same
     default constraints exactly when they get the same selector.
   - If the default constraints apply and any of them is `DoNotSchedule`, the pod is unsignable.
-  - Building the selector lists the Services in the pod's namespace, the same work `PreScore` does
-    without batching. No index is needed.
 - **Batch creation:** a Service can change between `PreScore` and signing the first pod. The plugin
   refuses to start a batch if the selector its `PreScore` used (including when `PreScore` skipped
   because no selector applied at scoring time) differs from the signed selector, so the batch's
