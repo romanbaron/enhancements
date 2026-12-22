@@ -458,8 +458,9 @@ Then it determines whether to store new batch state:
 - Statistics are recorded (batchedPods counter incremented).
 
 **If no hint was provided or the hint was not used:**
-- If the pod has valid pod and cluster-state signatures, there are remaining nodes in the sorted
-  list, and no plugin refuses to let the pod start a batch, new batch state is created containing:
+- If both the pod signature and cluster-state signature are valid, there are remaining nodes in the
+  sorted list, and no plugin refuses to let the pod start a batch, new batch state is created
+  containing:
   - The pod's signature and cluster-state signature
   - The sorted list of remaining feasible nodes and their raw scores per plugin
   - Creation timestamp (for the expiration check)
