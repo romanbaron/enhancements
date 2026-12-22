@@ -692,24 +692,23 @@ hinted node is always filtered again, and it is bounded by the same 500ms `maxBa
 
 #### Affinity label key index must match the cluster
 
-The [affinity label key index](#affinity-label-key-index) is new state in the scheduler cache. If
-its counts drift from the pods in the cache, a key that is still counted after its last term is
-gone only splits batches. A key that is missing while a term still uses it is worse: pods that the
-term treats differently could share a batch, and get the scores of the batch's first pod.
+The [affinity label key index](#affinity-label-key-index) adds reference-counted state to the
+scheduler cache. If its counts ever drift from the actual pods in the cache, an extra key is
+harmless and only splits batches more than necessary. A missing key is worse, since two pods could
+end up sharing a batch even though an existing affinity rule treats them differently.
 
-This is mitigated by:
-- following the reviewed pattern of PVC reference counting, at the same points in the cache and
-  the snapshot;
-- unit tests that apply random sequences of added, assumed, forgotten, updated and removed pods,
-  including in PodGroup cycles, and require the index to return the same keys as a walk over the
-  pods after every step;
-- `Filter` checking every hinted node again, so a wrong match can never place a pod on an infeasible
-  node (at worst it affects scores or omits feasible nodes that were filtered out for the batch's
-  first pod).
+To keep the index accurate and limit the impact of any bug:
+- It follows the same cache and snapshot hook points already used for PVC reference counting.
+- Unit tests run random sequences of pod add, assume, forget, update, and remove operations
+  (including PodGroup cycles) and verify after every step that the index matches a full scan of the
+  cache.
+- `Filter` still runs on every hinted node, so a bad batch match can never place a pod on an
+  infeasible node. At worst, it affects scores or misses a feasible node that was filtered out for
+  the batch's first pod.
 
-Keeping the index costs a few hundred nanoseconds per pod with affinity terms added to or removed
-from the cache. Scheduler performance tests showed no measurable change in throughput or latency,
-including for workloads where every pod has affinity terms.
+Maintaining the index adds a few hundred nanoseconds when a pod with affinity terms enters or
+leaves the cache, and scheduler benchmarks show no measurable change in throughput or latency even
+when every pod has affinity terms.
 
 #### Incremental PreScore updates must match a fresh PreScore
 
