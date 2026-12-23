@@ -615,8 +615,18 @@ the answer until the next `GetNodeHint`. Then, for each plugin that needs it, `S
 cached node against the batch's copy and the raw scores are updated. A plugin that doesn't need it
 keeps its cached raw scores for the other nodes, which skips its O(M) `Score` pass.
 
-The up-to-date PreScore state assumes that every batch pod is still placed. If a placement is
-undone before the next pod is scheduled, the batch is flushed.
+The up-to-date PreScore state assumes that every batch pod stays placed. Placements are counted
+when results are stored, before the pod is assumed, reserved, and bound. If a placement is rolled
+back synchronously, or a `PodGroup` placement is switched, reverted, or fails binding preparation,
+the batch is discarded before it is reused. `PodGroup` paths flush it explicitly, and for a single
+pod the batch checks that the previous pod is still on its chosen node in the snapshot. Dropping
+the batch discards its copy of the state and its incremental counts together, so
+`PreScoreExtensions` only ever adds pods and needs no `RemovePod` method.
+
+Failures that happen later and asynchronously, such as a failed `Bind` in the background after a
+later pod has already advanced the batch, are not undone right away. They can linger in the scoring
+counts until the batch is discarded or expires after 500 ms. This affects scores only, never
+feasibility, because `Filter` always runs again.
 
 #### NormalizeScore on a Subset
 
@@ -727,8 +737,11 @@ results computed when it was created. Two points need care:
   They share one consistent view, so the batch's spread counts always match its signature.
 - **During the batch:** the scoring information that the batch keeps up to date reflects the
   cluster when the batch was created, for example how many matching pods each topology domain has.
-  Changes made outside the batch, such as a pod bound by another scheduler, or an earlier batch pod
-  that fails to bind, are not seen until the next batch.
+  Changes made outside the batch, such as a pod bound by another scheduler, are not seen until the
+  next batch. An earlier batch pod whose `Bind` fails asynchronously after a later pod has already
+  advanced the batch lingers in the counts until the batch is discarded or expires. Synchronous
+  rollbacks discard the batch instead (see
+  [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
 
 This is the same kind of staleness as for the cached scores. It only affects scores, since the
 hinted node is always filtered again, and it is bounded by the same 500 ms batch expiry.
