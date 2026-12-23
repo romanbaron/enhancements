@@ -383,6 +383,23 @@ type ClusterStateSignPlugin interface {
 }
 ```
 
+Within one scheduling attempt, cluster-state signing is memoized lazily in the attempt's
+`CycleState`. The first step of the attempt that needs a plugin's cluster-state signing input (the
+batch lookup, `PreFilter`, `PreScore`, or storing the batch) calls `SignPodWithClusterState` once
+and keeps the resolved result for the rest of the attempt. Later steps reuse it. For example,
+`PodTopologySpread` reuses the selector it signed in both `PreFilter` and `PreScore`, and storing
+the batch reuses the signature without scanning Services again. This has three effects:
+
+- Service selector resolution is capped at one scan per scheduling attempt.
+- Signing, `PreFilter`, and `PreScore` share one consistent view, so a Service created during the
+  attempt can't make the signature and the scores disagree, and no separate validation step is
+  needed.
+- `SignPodWithClusterState` takes only the context and the pod, not a `CycleState`, so it can also
+  be called for `PodGroup` pods before a scheduling attempt begins.
+
+The batch keeps a copy of the first pod's `CycleState` without this memo, so nothing carries over
+between attempts.
+
 `PodTopologySpread` and `InterPodAffinity` are the two default-configuration plugins that implement
 `ClusterStateSignPlugin`. See
 [Cluster-state signature per plugin](#cluster-state-signature-per-plugin) in Design Details.
@@ -453,10 +470,10 @@ Then it determines whether to store new batch state:
 - Statistics are recorded (batchedPods counter incremented).
 
 **If no hint was provided or the hint was not used:**
-- If both the pod signature and cluster-state signature are valid, there are remaining nodes in the
-  sorted list, and no plugin refuses to let the pod start a batch, new batch state is created
-  containing:
-  - The pod's signature and cluster-state signature
+- If both the pod signature and cluster-state signature are valid and there are remaining nodes in
+  the sorted list, new batch state is created containing:
+  - The pod's signature and cluster-state signature, reused from this scheduling attempt so the
+    cluster isn't read again
   - The sorted list of remaining feasible nodes and their raw scores per plugin
   - Creation timestamp (for the expiration check)
   - A private copy of the pod's scoring information, updated with the pod's placement, and a record
@@ -575,7 +592,8 @@ type PreScoreExtensions interface {
 **Where the state lives.** The batch keeps its own copy of pod 1's `CycleState`, so scoring
 information stays current without touching any pod's live state:
 
-- When the batch is created, the copy is made and updated with pod 1's placement.
+- When the batch is created, the copy is made without the attempt's memoized signing results (see
+  [Cluster-state signature](#cluster-state-signature)) and updated with pod 1's placement.
 - Plugins implementing `PreScoreExtensions` are updated and scored against the batch's copy.
 - All other plugins run `PreScore` and are scored against a separate copy of the current pod's
   `CycleState`.
@@ -596,20 +614,6 @@ pod is evaluated. Each plugin reports whether other nodes need rescoring, and th
 the answer until the next `GetNodeHint`. Then, for each plugin that needs it, `Score` runs for every
 cached node against the batch's copy and the raw scores are updated. A plugin that doesn't need it
 keeps its cached raw scores for the other nodes, which skips its O(M) `Score` pass.
-
-**Batch start validation.** Some checks on the batch's first pod aren't about scoring information,
-such as the default selector consistency check of `PodTopologySpread` (see
-[PodTopologySpread](#podtopologyspread)). They run through a separate hook when the batch is
-created, independent of `PreScoreExtensions`.
-
-```go
-// BatchStartValidator is implemented by plugins that can refuse to let a pod start a batch.
-type BatchStartValidator interface {
-	// ValidateBatchStart is called after the batch's first pod was filtered and scored, with that
-	// pod and its CycleState. A non-success status means the pod must not start a batch.
-	ValidateBatchStart(ctx context.Context, state fwk.CycleState, pod *v1.Pod) *fwk.Status
-}
-```
 
 The up-to-date PreScore state assumes that every batch pod is still placed. If a placement is
 undone before the next pod is scheduled, the batch is flushed.
@@ -711,14 +715,16 @@ scheduled one by one and in PodGroup cycles, and by the existing metrics and the
 #### Cluster state can change between signing and scoring
 
 The cluster-state signature is computed against the current cluster state, but a batch reuses
-results computed when it was created. Two gaps remain:
+results computed when it was created. Two points need care:
 
-- **Between signing and `PreScore`:** a cluster change, such as a Service created in between, can
-  leave a pod's cluster-state signature and its scores disagreeing. The scheduler already reads
-  `PodTopologySpread`'s default selector twice per cycle without batching, in `PreFilter` and
-  `PreScore`. For the batch's first pod, the plugin refuses to start a batch if the selector its
-  `PreScore` used (including when `PreScore` skipped because no selector applied at scoring time)
-  differs from the signed selector, so the batch's spread counts always match its signature.
+- **Between signing and `PreScore`:** without care, a cluster change, such as a Service created in
+  between, could leave a pod's cluster-state signature and its scores disagreeing. Under the system
+  defaults (both constraints are `ScheduleAnyway`), `PreFilter` only builds the `DoNotSchedule`
+  constraints and returns early without scanning Services, so scheduling without batching scans
+  the Services once per attempt, in `PreScore`. Batching keeps that single scan: the first step of
+  an attempt that needs the selector resolves it once, and signing, `PreFilter`, `PreScore`, and
+  storing the batch all reuse that result (see [Cluster-state signature](#cluster-state-signature)).
+  They share one consistent view, so the batch's spread counts always match its signature.
 - **During the batch:** the scoring information that the batch keeps up to date reflects the
   cluster when the batch was created, for example how many matching pods each topology domain has.
   Changes made outside the batch, such as a pod bound by another scheduler, or an earlier batch pod
@@ -844,10 +850,10 @@ a selector built from those objects.
     while the pod is queued, this selector is computed at comparison time.
   - A pod is unsignable if the default selector is non-empty and any configured default constraint
     is `DoNotSchedule`.
-- **Batch creation:** a Service can change between `PreScore` and signing the first pod. To keep
-  the batch's spread counts consistent with its signature, the plugin refuses to start a batch if
-  the default selector that `PreScore` used (including when `PreScore` skipped because no selector
-  applied at scoring time) differs from the selector that was signed.
+- **One selector per attempt:** the default selector is resolved once per scheduling attempt, by
+  the first step that needs it. Signing, `PreFilter`, `PreScore`, and storing the batch all reuse
+  it, so Services are scanned once per attempt and the batch's spread counts match its signature,
+  even if a Service changes during the attempt.
 - **Placements:** when constraints apply, each placement raises the count of its topology domain,
   and with it the scores of every node in that domain. After each placement the batch updates the
   counts and checks whether other nodes need new scores:
@@ -992,16 +998,19 @@ Rescoring-specific unit tests (will be added to `batching_test.go` and `schedule
 - Raw scores are correctly populated by `StoreScheduleResults` after a full pipeline run.
 
 Cluster-state signature unit tests:
-- A pod whose cluster state can't be signed, or a plugin that refuses to let it start a batch,
-  prevents the batch; a different cluster-state signature or a missing previous pod flushes it.
+- A pod whose cluster state can't be signed prevents the batch; a different cluster-state
+  signature or a missing previous pod flushes it.
 - Signing the same pod twice against the same cluster state gives the same signature.
+- Within one attempt, `SignPodWithClusterState` runs at most once per plugin and later steps reuse
+  the result, and the `CycleState` copy kept by the batch doesn't contain the memo.
 - Other cached nodes are rescored on both paths of the last chosen node feasibility check.
 - `PodTopologySpread`: the state after `AddPodToPreScoreState` scores nodes the same as a fresh
   `PreScore`; `AddPodToPreScoreState` on a `preScoreState.Clone()` leaves the original unchanged;
   `AddPodToPreScoreState` returns `rescoreOtherNodes == false` for hostname-only constraints and
   `true` for mixed constraints when a non-hostname count changes; the signature changes once a
-  Service selecting the pods is created or deleted; `ValidateBatchStart` refuses a batch if the
-  selector changed since `PreScore`.
+  Service selecting the pods is created or deleted; `PreFilter`, `PreScore`, and signing see the
+  same default selector within an attempt even if a Service changes mid-attempt, and Services are
+  scanned once per attempt.
 - `InterPodAffinity`: labels are signed only on keys that existing pods' terms use, respecting the
   terms' namespaces.
 - Affinity label key index: after every step of random sequences of cache and snapshot operations,
@@ -1828,9 +1837,11 @@ An earlier version of this KEP took that approach. It was replaced because:
   with cached raw scores for unaffected nodes and runs `NormalizeScore` on the full set. See
   [Alternatives](#alternatives) for the full design.
 - **Faster signing with many Services**: To sign a pod, `PodTopologySpread` looks through the
-  Services in the pod's namespace. Keeping a per-namespace index of the label keys that Services
-  select on would keep signing fast in namespaces with many Services. The index would have to agree
-  with the Services that `PreScore` sees, which the scheduler cache doesn't track today.
+  Services in the pod's namespace, once per scheduling attempt. If profiling shows these scans
+  becoming a bottleneck, `Snapshot` could pin immutable per-namespace Service selector records and
+  a value-aware per-namespace revision shared across `PreFilter`, `PreScore`, and signing. A
+  keys-only index would not be enough, because it would race with the live lister reads in
+  `PreScore`.
 
 ## Infrastructure Needed (Optional)
 
