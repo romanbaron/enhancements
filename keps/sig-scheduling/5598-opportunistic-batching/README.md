@@ -244,13 +244,14 @@ within the same mechanism.
 Finally, under the default scheduler configuration, batching does not apply to any pod
 ([kubernetes/kubernetes#144245]):
 
-- **`PodTopologySpread`** refuses to sign any pod when default spread constraints are configured.
-- **`InterPodAffinity`** signs all pod labels, so pods with a unique label each, such as indexed
-  Job pods, never share a signature.
+- **`PodTopologySpread`** can't tell from the pod alone whether the default spread constraints
+  apply to it, so it keeps every pod out of batching when defaults are configured.
+- **`InterPodAffinity`** treats every pod label as significant, so pods that each carry a unique
+  label, such as indexed Job pods, never count as compatible.
 
-The cluster-state signature solves this: instead of including cluster state in the pod signature or
-making the pod unsignable, a plugin signs the cluster facts that decide how it treats the pod, such
-as which Services select it, against the current cluster state.
+The cluster-state signature solves this: instead of folding cluster state into the pod signature or
+excluding the pod, each plugin records the cluster facts that decide how it treats the pod, such as
+which Services select it, at the time pods are compared.
 
 [kubernetes/kubernetes#137707]: https://github.com/kubernetes/kubernetes/issues/137707
 [kubernetes/kubernetes#144245]: https://github.com/kubernetes/kubernetes/issues/144245
@@ -299,7 +300,7 @@ account (cluster-dependent facts are captured separately in the
 and computed when the pod is queued. Assigning a pod to a node must not make other nodes feasible.
 This is the invariant that allows cached results to be reused.
 
-Pods for which a plugin can't guarantee this receive a nil signature and fall back to the standard
+Pods for which a plugin can't guarantee this can't be batched and fall back to the standard
 full-pipeline path.
 
 A new framework interface allows out-of-tree plugins to construct a signature. Each plugin returns a
@@ -352,11 +353,11 @@ two, as discussed in [kubernetes/kubernetes#142726]:
 - **Pod signature:** derived from the pod alone, computed by `SignPod` when the pod is queued, and
   cached with it.
 - **Cluster-state signature:** derived from the cluster facts that decide how a plugin treats the
-  pod, computed by `SignPodWithClusterState` against the current cluster state whenever pods are
-  compared, and never cached with the pod.
+  pod, computed against the current cluster state whenever pods are compared, and never cached with
+  the pod.
 
-Two pods share a batch only if both signatures are equal, byte for byte. Under the same cluster
-state, such pods receive identical scores and feasibility results for any given set of nodes.
+Two pods share a batch only if both signatures are equal. Under the same cluster state, such pods
+receive identical scores and feasibility results for any given set of nodes.
 
 [kubernetes/kubernetes#142726]: https://github.com/kubernetes/kubernetes/issues/142726
 
@@ -447,8 +448,8 @@ Then it determines whether to store new batch state:
 **If a hint was used** (hintedNode == chosenNode):
 - The cached result was reused successfully.
 - No new batch state is stored; the existing batch continues.
-- The placement is passed to each plugin's [`PreScoreExtensions`](#rescoring-other-cached-nodes)
-  `AddPodToPreScoreState`, if any.
+- Each plugin that maintains scoring information for the batch updates its copy to reflect the
+  placement (see [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
 - Statistics are recorded (batchedPods counter incremented).
 
 **If no hint was provided or the hint was not used:**
@@ -458,8 +459,8 @@ Then it determines whether to store new batch state:
   - The pod's signature and cluster-state signature
   - The sorted list of remaining feasible nodes and their raw scores per plugin
   - Creation timestamp (for the expiration check)
-  - A clone of the pod's `CycleState`, updated with the pod's placement by each plugin's
-    `PreScoreExtensions` `AddPodToPreScoreState`, and a pending per-plugin rescore flag (see
+  - A private copy of the pod's scoring information, updated with the pod's placement, and a record
+    of which plugins need to refresh scores for other cached nodes (see
     [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes))
 - Otherwise, no batch state is stored.
 
@@ -494,9 +495,9 @@ after a placement, rescoring re-runs `Score` only where scores changed:
   on other nodes and whose placement changed such a score. The rest keep their cached scores (see
   [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
 
-A plugin without `PreScoreExtensions` must score node-locally: a placement must not change its
-scores for other nodes. Otherwise, the plugin must implement `PreScoreExtensions` or must not sign
-the pod.
+A plugin can let a pod join a batch if placing it leaves other nodes' scores unchanged, or if the
+plugin can update its scoring information and signal when other nodes need new scores. Otherwise,
+the plugin must not sign the pod.
 
 Pods whose placement can make nodes outside the cached list feasible are unsignable, because
 rescoring can't add nodes to the cached list.
@@ -508,9 +509,9 @@ flushing the batch:
 
 1. Node A is re-inserted into the cached sorted list. Since it is still feasible, it can host
    additional pods.
-2. `PreScore` runs for plugins without `PreScoreExtensions` to populate the state required by
-   `Score`. Plugins with `PreScoreExtensions` already have up-to-date `PreScore` state in the
-   batch's `CycleState` (see [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
+2. Before scoring node A again, the scheduler reuses the scoring information that the batch keeps
+   current for plugins that maintain it, while other plugins run `PreScore` as usual (see
+   [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
 3. `Score` is called for each scoring plugin against node A. The resulting score accurately
    reflects the previous pod's placement.
 4. `NormalizeScore` is called for each plugin over all nodes in the cached list (the re-inserted
@@ -522,7 +523,7 @@ flushing the batch:
 
 | Scenario | Batching disabled | Batching enabled |
 |---|---|---|
-| One-pod-per-node | O(N) filter + O(N) Score + O(N) NormalizeScore | O(1) filter, 0 scoring |
+| One-pod-per-node | O(N) filter + O(N) Score + O(N) NormalizeScore | O(M) NormalizeScore |
 | Multi-pod-per-node | O(N) filter + O(N) Score + O(N) NormalizeScore | O(1) filter + O(P) PreScore + O(1) Score + O(M) NormalizeScore + O(M log M) sort |
 
 Where P is the number of plugins and M is the number of nodes in the cached list (M ≤ N). For
@@ -540,22 +541,21 @@ that plugin to the next cycle (see [Rescoring Other Cached Nodes](#rescoring-oth
 #### Rescoring Other Cached Nodes
 
 Some plugins' score for a node also depends on pods placed on other nodes. For example,
-`PodTopologySpread` counts matching pods in the node's topology domain, so placing a pod changes
-the score of every node in that domain, not only the node it landed on. For these plugins, the
-batch rescores all cached nodes with the plugin's own `Score` and `NormalizeScore` and re-sorts the
-list, whether or not the last chosen node is still feasible. Other plugins keep their cached scores.
+`PodTopologySpread` prefers nodes in topology domains (such as zones) that hold fewer matching
+pods. Placing a pod raises the count of its whole domain, so it changes the score of every node in
+that domain, not only the node it landed on. When that happens, the batch rescores all cached nodes
+for that plugin and re-sorts the list, whether or not the last chosen node is still feasible. Other
+plugins keep their cached scores.
 
-`Score` needs PreScore state that includes the earlier batch pods. The simplest way to get it is to
-re-run the plugin's `PreScore` in every cycle, since the snapshot already contains those pods. But
-`PodTopologySpread`'s `PreScore` counts matching pods on every node in the cluster, so every batched
-pod would pay an O(N) pass, the cost that batching removes.
+Scoring needs those counts to include the earlier batch pods. Recounting matching pods across the
+cluster for every pod would work, but it is an O(N) pass per pod, which is the cost that batching
+removes. Instead, the batch keeps the counts and updates them as pods are placed.
 
-Instead, plugins can implement an internal `PreScoreExtensions` interface (in
-`pkg/scheduler/framework`, not the public `staging` package) modeled on `PreFilterExtensions`,
-updating their `PreScore` state in O(1) per placement. Staying internal avoids locking in a
-public API ahead of a future `Rescore` extension point. The method is named
-`AddPodToPreScoreState` rather than `AddPod`, to avoid a name collision with
-`PreFilterExtensions` on plugins that implement both.
+To do this, plugins can implement an internal `PreScoreExtensions` interface, modeled on
+`PreFilterExtensions`, that updates their `PreScore` state in O(1) per placement. It stays internal
+to avoid locking in a public API ahead of a future `Rescore` extension point. Its method is named
+`AddPodToPreScoreState` rather than `AddPod`, to avoid a name collision with `PreFilterExtensions`
+on plugins that implement both.
 
 ```go
 // PreScoreExtensions is implemented by plugins whose PreScore state can be updated incrementally
@@ -572,15 +572,13 @@ type PreScoreExtensions interface {
 }
 ```
 
-**CycleState routing.** Without a per-plugin hook to write PreScore state back, the batch keeps
-the state of `PreScoreExtensions` plugins in a `CycleState` of its own:
+**Where the state lives.** The batch keeps its own copy of pod 1's `CycleState`, so scoring
+information stays current without touching any pod's live state:
 
-- When a batch is created, pod 1's `CycleState` is cloned for the batch, and
-  `AddPodToPreScoreState` is called for pod 1's placement.
-- Plugins implementing `PreScoreExtensions` run `AddPodToPreScoreState`, `Score`, and
-  `NormalizeScore` against the batch's cloned `CycleState`.
-- All other plugins run `PreScore`, `Score`, and `NormalizeScore` against a separate clone of the
-  current pod's `CycleState`.
+- When the batch is created, the copy is made and updated with pod 1's placement.
+- Plugins implementing `PreScoreExtensions` are updated and scored against the batch's copy.
+- All other plugins run `PreScore` and are scored against a separate copy of the current pod's
+  `CycleState`.
 
 `PreScoreExtensions` plugins must follow two contracts:
 
@@ -593,16 +591,16 @@ the state of `PreScoreExtensions` plugins in a `CycleState` of its own:
 not called on it and it stays skipped for the whole batch. Any non-success status from
 `AddPodToPreScoreState`, including `Skip`, flushes the batch.
 
-**Deferred rescoring.** `AddPodToPreScoreState` runs during `StoreScheduleResults`, before the next
-pod is evaluated. Whether other nodes need rescoring is saved per plugin on the batch and consumed
-by the next `GetNodeHint`: for each plugin that needs it, `Score` is called for every cached node
-against the batch's cloned `CycleState` and the raw scores are updated. A plugin that doesn't need
-it keeps its cached raw scores for the other nodes, which skips its O(M) `Score` pass.
+**Deferred rescoring.** A placement is applied when the pod's results are stored, before the next
+pod is evaluated. Each plugin reports whether other nodes need rescoring, and the batch remembers
+the answer until the next `GetNodeHint`. Then, for each plugin that needs it, `Score` runs for every
+cached node against the batch's copy and the raw scores are updated. A plugin that doesn't need it
+keeps its cached raw scores for the other nodes, which skips its O(M) `Score` pass.
 
-**Batch start validation.** Checks on the batch's first pod that aren't about PreScore state, such
-as the default selector consistency check of `PodTopologySpread` (see
-[PodTopologySpread](#podtopologyspread)), run through a separate internal hook, called when the
-batch is created. It is independent of `PreScoreExtensions`.
+**Batch start validation.** Some checks on the batch's first pod aren't about scoring information,
+such as the default selector consistency check of `PodTopologySpread` (see
+[PodTopologySpread](#podtopologyspread)). They run through a separate hook when the batch is
+created, independent of `PreScoreExtensions`.
 
 ```go
 // BatchStartValidator is implemented by plugins that can refuse to let a pod start a batch.
@@ -618,21 +616,20 @@ undone before the next pod is scheduled, the batch is flushed.
 
 #### NormalizeScore on a Subset
 
-To support rescoring, `batchState` also caches each plugin's raw score for each node in the cached
-list. Rescoring updates only the raw scores that a placement changes.
+To support rescoring, the batch also keeps each plugin's raw score for each node in the cached
+list, and rescoring updates only the raw scores that a placement changes.
 
-`NormalizeScore` is applied to the cached node subset rather than all feasible nodes. It still runs
-over the candidate set when any node's raw score changes or the candidate set shrinks. Skipping
-the peer `Score` pass avoids only the other nodes' raw `Score` calls, not `NormalizeScore`. When
-the cache is fresh,
+`NormalizeScore` runs over the cached nodes rather than all feasible nodes, and it runs again
+whenever any node's raw score changes or the candidate list shrinks. Skipping the peer `Score` pass
+avoids only the other nodes' raw `Score` calls, not `NormalizeScore`. When the cache is fresh,
 meaning the cached list contains exactly the nodes a fresh full pipeline would filter to, rescoring
 produces the same results as a full pipeline run: every raw score that a placement changes is
-rescored, and `NormalizeScore` sees the same set of nodes with the same scores. The exception is
-`PodTopologySpread`'s `TopologyNormalizingWeight`, which stays frozen from pod 1's filtered node
-set instead of being recomputed for each pod.
+rescored, and `NormalizeScore` sees the same set of nodes with the same scores.
 
-The only source of divergence is cache staleness: if cluster state has changed since the initial
-full pipeline run, cached raw scores that weren't rescored may be slightly out of date. This is
+Rescoring can differ slightly from a fresh run in two ways. `PodTopologySpread` keeps the spread
+weight it computed from pod 1's feasible nodes instead of recomputing it for each pod. And if
+cluster state has changed since the initial full pipeline run, cached raw scores that weren't
+rescored may be slightly out of date. This is
 bounded by the 500ms `maxBatchAge` expiry (see [Risks and Mitigations](#risks-and-mitigations)).
 
 ### Notes/Constraints/Caveats (Optional)
@@ -699,8 +696,8 @@ popped and not re-inserted (one-pod-per-node case). Each scheduler profile maint
 `batchState`, so the total overhead scales with the number of active profiles - typically one or two
 in practice.
 
-A batch also holds a clone of pod 1's `CycleState`. For `PodTopologySpread` its state is mostly a
-count per topology domain and constraint, which is small in comparison.
+A batch also keeps a private copy of the first pod's scoring information. For `PodTopologySpread`
+this is mostly a count per topology domain and constraint, which is small in comparison.
 
 #### Batching under the default configuration
 
@@ -719,17 +716,16 @@ results computed when it was created. Two gaps remain:
 - **Between signing and `PreScore`:** a cluster change, such as a Service created in between, can
   leave a pod's cluster-state signature and its scores disagreeing. The scheduler already reads
   `PodTopologySpread`'s default selector twice per cycle without batching, in `PreFilter` and
-  `PreScore`. For the batch's first pod, the plugin's `ValidateBatchStart` refuses to start a batch
-  if the selector its `PreScore` used (including when `PreScore` skipped because no selector
-  applied at scoring time) differs from the signed selector, so the batch's spread counts always
-  match its signature.
-- **During the batch:** the PreScore state that the batch keeps up to date reflects the cluster when
-  the batch was created, for example how many matching pods each topology domain has. Changes made
-  outside the batch, such as a pod bound by another scheduler, or an earlier batch pod that fails to
-  bind, are not seen until the next batch.
+  `PreScore`. For the batch's first pod, the plugin refuses to start a batch if the selector its
+  `PreScore` used (including when `PreScore` skipped because no selector applied at scoring time)
+  differs from the signed selector, so the batch's spread counts always match its signature.
+- **During the batch:** the scoring information that the batch keeps up to date reflects the
+  cluster when the batch was created, for example how many matching pods each topology domain has.
+  Changes made outside the batch, such as a pod bound by another scheduler, or an earlier batch pod
+  that fails to bind, are not seen until the next batch.
 
 This is the same kind of staleness as for the cached scores. It only affects scores, since the
-hinted node is always filtered again, and it is bounded by the same 500ms `maxBatchAge` expiry.
+hinted node is always filtered again, and it is bounded by the same 500 ms batch expiry.
 
 #### Affinity label key index must match the cluster
 
@@ -753,13 +749,14 @@ when every pod has affinity terms.
 
 #### Incremental PreScore updates must match a fresh PreScore
 
-`AddPodToPreScoreState` repeats the plugin's PreScore counting for each placed pod. If it diverges
-from `PreScore`, batched pods could be spread differently from pods scheduled without batching.
+Updating spread counts must agree with counting from scratch. The batch updates the counts for each
+placed pod instead of recounting. If the two diverge, batched pods could be spread differently from
+pods scheduled without batching.
 
-This is mitigated by unit tests that require the state after `AddPodToPreScoreState` to score nodes
-the same as a fresh `PreScore` on a snapshot containing those pods, by unit tests that
-`AddPodToPreScoreState` leaves the `CycleState` it was cloned from unchanged, and by integration
-tests that compare placements with batching enabled and disabled.
+This is mitigated by unit tests that require the updated counts to score nodes the same as a fresh
+`PreScore` on a snapshot containing those pods, by unit tests that the update leaves the state it
+was copied from unchanged, and by integration tests that compare placements with batching enabled
+and disabled.
 
 ## Design Details
 
@@ -789,8 +786,8 @@ scheduler. It only needs to be comparable between pods on a given running schedu
    iteration.
  * **ImageLocality:** We use the canonicalized image names from the Volumes as the signature.
  * **InterPodAffinity:** If either the PodAffinity or PodAntiAffinity fields are set, the pod is
-   marked unsignable, otherwise it returns an empty signature. The pod's labels on the keys that
-   existing pods' affinity rules use are part of its cluster-state signature.
+   marked unsignable, otherwise it adds nothing to the pod signature. The pod's labels on the keys
+   that existing pods' affinity rules use are part of its cluster-state signature.
  * **NodeAffinity:** We use the NodeAffinity and NodeSelector fields, plus any defaults set in
    configuration as the signature.
  * **NodeName:** We use the NodeName field as the signature.
@@ -840,28 +837,28 @@ a selector built from those objects.
     config even if the defaults end up not applying.
 - **Cluster-state signature:**
   - For pods with explicit constraints, or when the profile has no configured defaults, this plugin
-    contributes no cluster-state fragment.
+    adds nothing to the pod's cluster-state signature, since explicit constraints already carry
+    their own selector in the pod signature.
   - Otherwise, build and sign the default selector from the Services and workload controllers that
     select the pod (using an empty selector when none applies). Because those objects can change
     while the pod is queued, this selector is computed at comparison time.
   - A pod is unsignable if the default selector is non-empty and any configured default constraint
     is `DoNotSchedule`.
-- **Batch creation:** `PodTopologySpread` implements `BatchStartValidator`. A Service can change
-  between `PreScore` and signing the first pod, so `ValidateBatchStart` refuses to start a batch if
-  the selector its `PreScore` used (including when `PreScore` skipped because no selector applied at
-  scoring time) differs from the signed selector. The batch's spread counts then always match its
-  signature. This check is separate from `PreScoreExtensions`.
-- **Placements:** when constraints apply, each placement changes the counts of its topology domain,
-  and with them the scores of every node in it. The plugin's `PreScoreExtensions` implementation
-  updates the counts in the batch's cloned `CycleState` and reports whether other nodes need
-  rescoring:
-  - No rescoring if all constraints are hostname-only, or no non-hostname domain count changed.
-    Only the placed node's score changes, so the O(M) `Score` pass over the peers is skipped.
-  - Rescoring if a non-hostname domain count changed. The next `GetNodeHint` then rescores the
-    cached nodes (see [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
+- **Batch creation:** a Service can change between `PreScore` and signing the first pod. To keep
+  the batch's spread counts consistent with its signature, the plugin refuses to start a batch if
+  the default selector that `PreScore` used (including when `PreScore` skipped because no selector
+  applied at scoring time) differs from the selector that was signed.
+- **Placements:** when constraints apply, each placement raises the count of its topology domain,
+  and with it the scores of every node in that domain. After each placement the batch updates the
+  counts and checks whether other nodes need new scores:
+  - If all constraints are on the hostname, or no count of a larger domain such as a zone changed,
+    only the node that received the pod changes score. The other cached nodes keep their scores and
+    the O(M) `Score` pass is skipped.
+  - If a count of a larger domain changed, the next `GetNodeHint` rescores the cached nodes (see
+    [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
 
-  `AddPodToPreScoreState` doesn't recompute `TopologyNormalizingWeight`, which stays as pod 1's
-  `PreScore` set it from the filtered node set.
+  The weight that scales the spread scores is computed from pod 1's feasible nodes. It is not
+  recomputed for later pods.
 
 #### InterPodAffinity
 
@@ -870,7 +867,8 @@ pods' terms that match its labels.
 
 - **Pod signature:** pods with their own `PodAffinity` or `PodAntiAffinity` terms are unsignable.
   For other pods, only existing pods' terms matter, and which label keys those terms read depends
-  on cluster state, so the pod signature is empty.
+  on cluster state, so this plugin adds nothing to the pod signature and covers the pod entirely in
+  its cluster-state signature below.
 - **Cluster-state signature:**
   - Using the [affinity label key index](#affinity-label-key-index), the plugin signs the pod's
     values on the label keys referenced by existing pods' terms that can apply to its namespace.
@@ -1815,23 +1813,24 @@ An earlier version of this KEP took that approach. It was replaced because:
 
 - **Inter-pod affinity signability**: Pods with their own inter-pod affinity rules are unsignable.
   Required anti-affinity scoped to the node's hostname is the natural next step. Preferred rules
-  could be supported like `PodTopologySpread`, by keeping `InterPodAffinity`'s PreScore state up to
-  date.
+  could be supported the way `PodTopologySpread` is, by keeping the plugin's scoring information up
+  to date as pods are placed.
 - **`DoNotSchedule` spread constraints**: Supporting them needs the batch to detect placements that
   make nodes outside the cached list feasible, for example when a placement raises the minimum
   domain count.
-- **PreScore optimization**: Internal `PreScoreExtensions` is part of the main design and only
-  `PodTopologySpread` uses it. Future work is to graduate it to a public `staging` framework API or
-  a `Rescore` extension point, and to adopt it in more node-local scoring plugins, so that
-  rescoring wouldn't re-run their `PreScore`, as preemption already avoids re-running `PreFilter`.
+- **Reuse scoring preparation in more plugins**: Today only `PodTopologySpread` keeps its scoring
+  preparation up to date as pods are placed, so rescoring still repeats `PreScore` for every other
+  plugin. Offering this as a public framework extension point, possibly as part of a `Rescore`
+  extension point, would let more node-local plugins skip it, as preemption already avoids
+  re-running `PreFilter`.
 - **New Rescore extension point**: A dedicated `Rescore` plugin interface could handle related-node
   score updates. Plugins would return raw scores for all affected nodes; the framework combines them
   with cached raw scores for unaffected nodes and runs `NormalizeScore` on the full set. See
   [Alternatives](#alternatives) for the full design.
-- **Service selector key index**: `PodTopologySpread` lists the Services in the pod's namespace to
-  sign it. An index of the label keys that Services select on, per namespace, would make signing
-  O(keys) in namespaces with many Services. It must stay consistent with the Service lister that
-  `PreScore` reads, which the scheduler cache doesn't track today.
+- **Faster signing with many Services**: To sign a pod, `PodTopologySpread` looks through the
+  Services in the pod's namespace. Keeping a per-namespace index of the label keys that Services
+  select on would keep signing fast in namespaces with many Services. The index would have to agree
+  with the Services that `PreScore` sees, which the scheduler cache doesn't track today.
 
 ## Infrastructure Needed (Optional)
 
