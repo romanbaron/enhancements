@@ -295,10 +295,10 @@ mechanism and rescoring.
 
 The pod scheduling signature identifies pods that are equivalent from a scheduling perspective. It
 captures all scheduling-relevant facts from the pod itself, without taking cluster state into
-account (cluster-dependent facts are captured separately in the
-[Cluster-state signature](#cluster-state-signature)). The signature is derived from the pod alone
-and computed when the pod is queued. Assigning a pod to a node must not make other nodes feasible.
-This is the invariant that allows cached results to be reused.
+account (cluster-dependent facts are captured separately in the cluster-state signature below).
+The signature is derived from the pod alone and computed when the pod is queued. Assigning a pod to
+a node must not make other nodes feasible. This is the invariant that allows cached results to be
+reused.
 
 Pods for which a plugin can't guarantee this can't be batched and fall back to the standard
 full-pipeline path.
@@ -430,20 +430,18 @@ current pod by checking:
 3. **Cache freshness:** The cached data must be sufficiently recent to avoid relying on stale
    scheduling decisions.
 4. **Cluster-state signature match:** The pod's cluster-state signature, computed now, must
-   exactly match the one computed for the batch's first pod (see
-   [Cluster-state signature](#cluster-state-signature)).
+   exactly match the one computed for the batch's first pod.
 5. **Last chosen node feasibility check:** Filter plugins are run against the node chosen in the
    previous cycle, to decide whether it stays in the cached list:
    - **Infeasible:** The node cannot host another pod from the batch (one-pod-per-node case),
      either it is at capacity or a per-node constraint (such as a host port conflict) prevents
      placement. The node is dropped from the list.
    - **Still feasible:** The node can host another pod (multi-pod-per-node case). It is put back
-     into the list and rescored for every plugin (see
-     [Rescoring the Last Chosen Node](#rescoring-the-last-chosen-node)).
+     into the list and rescored for every plugin.
 
    The check only concerns the last chosen node. The other cached nodes are not re-filtered here;
    they are rescored only for plugins whose scores for other nodes can change after the previous
-   placement (see [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
+   placement.
 
 If all checks pass, the operation pops the next best node from the cached sorted list and returns it
 as a hint (see [Integration with Scheduling Cycle](#integration-with-scheduling-cycle) below for how
@@ -466,7 +464,7 @@ Then it determines whether to store new batch state:
 - The cached result was reused successfully.
 - No new batch state is stored; the existing batch continues.
 - Each plugin that maintains scoring information for the batch updates its copy to reflect the
-  placement (see [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
+  placement.
 - Statistics are recorded (batchedPods counter incremented).
 
 **If no hint was provided or the hint was not used:**
@@ -477,8 +475,7 @@ Then it determines whether to store new batch state:
   - The sorted list of remaining feasible nodes and their raw scores per plugin
   - Creation timestamp (for the expiration check)
   - A private copy of the pod's scoring information, updated with the pod's placement, and a record
-    of which plugins need to refresh scores for other cached nodes (see
-    [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes))
+    of which plugins need to refresh scores for other cached nodes
 - Otherwise, no batch state is stored.
 
 The batch state is kept in memory only and is constrained to a short-lived validity window to
@@ -506,11 +503,9 @@ change. Most plugins score a node by its own state only, so their scores for oth
 valid. Some plugins' score for a node also depends on pods placed on other nodes. To keep batching
 after a placement, rescoring re-runs `Score` only where scores changed:
 
-- **The last chosen node**, if it is still feasible, is rescored for every plugin (see
-  [Rescoring the Last Chosen Node](#rescoring-the-last-chosen-node)).
+- **The last chosen node**, if it is still feasible, is rescored for every plugin.
 - **The other cached nodes** are rescored only for plugins whose score for a node depends on pods
-  on other nodes and whose placement changed such a score. The rest keep their cached scores (see
-  [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
+  on other nodes and whose placement changed such a score. The rest keep their cached scores.
 
 A plugin can let a pod join a batch if placing it leaves other nodes' scores unchanged, or if the
 plugin can update its scoring information and signal when other nodes need new scores. Otherwise,
@@ -527,8 +522,7 @@ flushing the batch:
 1. Node A is re-inserted into the cached sorted list. Since it is still feasible, it can host
    additional pods.
 2. Before scoring node A again, the scheduler reuses the scoring information that the batch keeps
-   current for plugins that maintain it, while other plugins run `PreScore` as usual (see
-   [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
+   current for plugins that maintain it, while other plugins run `PreScore` as usual.
 3. `Score` is called for each scoring plugin against node A. The resulting score accurately
    reflects the previous pod's placement.
 4. `NormalizeScore` is called for each plugin over all nodes in the cached list (the re-inserted
@@ -553,7 +547,7 @@ one-pod-per-node case the cached list shrinks every cycle, so `NormalizeScore` a
 remaining nodes (see [NormalizeScore on a Subset](#normalizescore-on-a-subset)).
 
 When a placement changes other nodes' scores for a plugin, rescoring adds an O(M) `Score` pass for
-that plugin to the next cycle (see [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
+that plugin to the next cycle.
 
 #### Rescoring Other Cached Nodes
 
@@ -592,8 +586,8 @@ type PreScoreExtensions interface {
 **Where the state lives.** The batch keeps its own copy of pod 1's `CycleState`, so scoring
 information stays current without touching any pod's live state:
 
-- When the batch is created, the copy is made without the attempt's memoized signing results (see
-  [Cluster-state signature](#cluster-state-signature)) and updated with pod 1's placement.
+- When the batch is created, the copy is made without the attempt's memoized signing results and
+  updated with pod 1's placement.
 - Plugins implementing `PreScoreExtensions` are updated and scored against the batch's copy.
 - All other plugins run `PreScore` and are scored against a separate copy of the current pod's
   `CycleState`.
@@ -733,8 +727,8 @@ results computed when it was created. Two points need care:
   constraints and returns early without scanning Services, so scheduling without batching scans
   the Services once per attempt, in `PreScore`. Batching keeps that single scan: the first step of
   an attempt that needs the selector resolves it once, and signing, `PreFilter`, `PreScore`, and
-  storing the batch all reuse that result (see [Cluster-state signature](#cluster-state-signature)).
-  They share one consistent view, so the batch's spread counts always match its signature.
+  storing the batch all reuse that result. They share one consistent view, so the batch's spread
+  counts always match its signature.
 - **During the batch:** the scoring information that the batch keeps up to date reflects the
   cluster when the batch was created, for example how many matching pods each topology domain has.
   Changes made outside the batch, such as a pod bound by another scheduler, are not seen until the
