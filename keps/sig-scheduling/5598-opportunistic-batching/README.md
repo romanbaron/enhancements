@@ -576,10 +576,10 @@ those plugins update that copy in place and score against it. All other plugins 
 
 `PreScoreExtensions` plugins must follow two contracts:
 
-- Any `StateData` that `AddPodToPreScoreState` mutates must deep-copy its mutable fields in
-  `Clone()`, so that `AddPodToPreScoreState` never mutates the first pod's live `CycleState`.
-- `Score` and `NormalizeScore` must not read `PreFilter` or `Filter` state, because the batch's
-  cloned `CycleState` holds the first pod's, not the current pod's.
+- `Clone()` must deep-copy any state that `AddPodToPreScoreState` updates, so batch updates don't
+  modify the first pod's `CycleState`.
+- `Score` and `NormalizeScore` must only read their own `PreScore` state, not `PreFilter` or
+  `Filter` state (which belongs to the first pod, not the current pod).
 
 **Skipped plugins.** A plugin whose initial `PreScore` returned `Skip` is not updated and stays
 skipped for the whole batch.
@@ -616,8 +616,8 @@ produces the same results as a full pipeline run: every raw score that a placeme
 rescored, and `NormalizeScore` sees the same set of nodes with the same scores.
 
 Rescoring can differ slightly from a fresh run in two ways. `PodTopologySpread` keeps the spread
-weight it computed from pod 1's feasible nodes instead of recomputing it for each pod. And if
-cluster state has changed since the initial full pipeline run, cached raw scores that weren't
+weight it computed from the first pod's feasible nodes instead of recomputing it for each pod. And
+if cluster state has changed since the initial full pipeline run, cached raw scores that weren't
 rescored may be slightly out of date. This is
 bounded by the 500ms `maxBatchAge` expiry (see [Risks and Mitigations](#risks-and-mitigations)).
 
@@ -843,8 +843,8 @@ a selector built from those objects.
   - If a count of a larger domain changed, the next `GetNodeHint` rescores the cached nodes (see
     [Rescoring Other Cached Nodes](#rescoring-other-cached-nodes)).
 
-  The weight that scales the spread scores is computed from pod 1's feasible nodes. It is not
-  recomputed for later pods.
+  The weight that scales the spread scores is computed from the first pod's feasible nodes. It is
+  not recomputed for later pods.
 
 #### InterPodAffinity
 
