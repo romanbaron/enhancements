@@ -383,12 +383,10 @@ type ClusterStateSignPlugin interface {
 }
 ```
 
-Within one scheduling attempt, cluster-state signing is memoized lazily in the attempt's
-`CycleState`, so looking up a batch and storing a new batch reuse the same signature without
-calling `SignPodWithClusterState` twice. `SignPodWithClusterState` still takes only the context and
-the pod, not a `CycleState`, so it can also be called for `PodGroup` pods before a scheduling
-attempt begins. The batch keeps a copy of the first pod's `CycleState` without this memo, so
-nothing carries over between attempts.
+Within one scheduling attempt, the cluster-state signature is computed on first use and reused for
+the rest of the attempt, so batch lookup and batch creation don't recompute it. It isn't carried
+over to later attempts. `SignPodWithClusterState` takes only the context and the pod, so it can
+also be called for `PodGroup` pods before a scheduling attempt begins.
 
 `PodTopologySpread` and `InterPodAffinity` are the two default-configuration plugins that implement
 `ClusterStateSignPlugin`. See
@@ -576,8 +574,8 @@ type PreScoreExtensions interface {
 **Where the state lives.** The batch keeps its own copy of pod 1's `CycleState`, so scoring
 information stays current without touching any pod's live state:
 
-- When the batch is created, the copy is made without the attempt's memoized signing results and
-  updated with pod 1's placement.
+- When the batch is created, the copy is made without the attempt's cached cluster-state signature
+  and updated with pod 1's placement.
 - Plugins implementing `PreScoreExtensions` are updated and scored against the batch's copy.
 - All other plugins run `PreScore` and are scored against a separate copy of the current pod's
   `CycleState`.
@@ -991,7 +989,7 @@ Cluster-state signature unit tests:
   signature or a missing previous pod flushes it.
 - Signing the same pod twice against the same cluster state gives the same signature.
 - Within one attempt, `SignPodWithClusterState` runs at most once per plugin and later steps reuse
-  the result, and the `CycleState` copy kept by the batch doesn't contain the memo.
+  the result, and the `CycleState` copy kept by the batch doesn't carry over the cached signature.
 - Other cached nodes are rescored on both paths of the last chosen node feasibility check.
 - `PodTopologySpread`: the state after `AddPodToPreScoreState` scores nodes the same as a fresh
   `PreScore`; `AddPodToPreScoreState` on a `preScoreState.Clone()` leaves the original unchanged;
