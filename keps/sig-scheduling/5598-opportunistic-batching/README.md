@@ -384,21 +384,11 @@ type ClusterStateSignPlugin interface {
 ```
 
 Within one scheduling attempt, cluster-state signing is memoized lazily in the attempt's
-`CycleState`. The first step of the attempt that needs a plugin's cluster-state signing input (the
-batch lookup, `PreFilter`, `PreScore`, or storing the batch) calls `SignPodWithClusterState` once
-and keeps the resolved result for the rest of the attempt. Later steps reuse it. For example,
-`PodTopologySpread` reuses the selector it signed in both `PreFilter` and `PreScore`, and storing
-the batch reuses the signature without scanning Services again. This has three effects:
-
-- Service selector resolution is capped at one scan per scheduling attempt.
-- Signing, `PreFilter`, and `PreScore` share one consistent view, so a Service created during the
-  attempt can't make the signature and the scores disagree, and no separate validation step is
-  needed.
-- `SignPodWithClusterState` takes only the context and the pod, not a `CycleState`, so it can also
-  be called for `PodGroup` pods before a scheduling attempt begins.
-
-The batch keeps a copy of the first pod's `CycleState` without this memo, so nothing carries over
-between attempts.
+`CycleState`, so looking up a batch and storing a new batch reuse the same signature without
+calling `SignPodWithClusterState` twice. `SignPodWithClusterState` still takes only the context and
+the pod, not a `CycleState`, so it can also be called for `PodGroup` pods before a scheduling
+attempt begins. The batch keeps a copy of the first pod's `CycleState` without this memo, so
+nothing carries over between attempts.
 
 `PodTopologySpread` and `InterPodAffinity` are the two default-configuration plugins that implement
 `ClusterStateSignPlugin`. See
@@ -721,14 +711,10 @@ scheduled one by one and in PodGroup cycles, and by the existing metrics and the
 The cluster-state signature is computed against the current cluster state, but a batch reuses
 results computed when it was created. Two points need care:
 
-- **Between signing and `PreScore`:** without care, a cluster change, such as a Service created in
-  between, could leave a pod's cluster-state signature and its scores disagreeing. Under the system
-  defaults (both constraints are `ScheduleAnyway`), `PreFilter` only builds the `DoNotSchedule`
-  constraints and returns early without scanning Services, so scheduling without batching scans
-  the Services once per attempt, in `PreScore`. Batching keeps that single scan: the first step of
-  an attempt that needs the selector resolves it once, and signing, `PreFilter`, `PreScore`, and
-  storing the batch all reuse that result. They share one consistent view, so the batch's spread
-  counts always match its signature.
+- **Between signing and `PreScore`:** a cluster change, such as a Service created in between, can
+  leave a pod's cluster-state signature and its scores briefly disagreeing, so the batch's spread
+  counts may not match what its signature describes. Like the staleness below, this only affects
+  scores and is bounded by the batch expiry.
 - **During the batch:** the scoring information that the batch keeps up to date reflects the
   cluster when the batch was created, for example how many matching pods each topology domain has.
   Changes made outside the batch, such as a pod bound by another scheduler, are not seen until the
@@ -857,10 +843,6 @@ a selector built from those objects.
     while the pod is queued, this selector is computed at comparison time.
   - A pod is unsignable if the default selector is non-empty and any configured default constraint
     is `DoNotSchedule`.
-- **One selector per attempt:** the default selector is resolved once per scheduling attempt, by
-  the first step that needs it. Signing, `PreFilter`, `PreScore`, and storing the batch all reuse
-  it, so Services are scanned once per attempt and the batch's spread counts match its signature,
-  even if a Service changes during the attempt.
 - **Placements:** when constraints apply, each placement raises the count of its topology domain,
   and with it the scores of every node in that domain. After each placement the batch updates the
   counts and checks whether other nodes need new scores:
@@ -1015,9 +997,7 @@ Cluster-state signature unit tests:
   `PreScore`; `AddPodToPreScoreState` on a `preScoreState.Clone()` leaves the original unchanged;
   `AddPodToPreScoreState` returns `rescoreOtherNodes == false` for hostname-only constraints and
   `true` for mixed constraints when a non-hostname count changes; the signature changes once a
-  Service selecting the pods is created or deleted; `PreFilter`, `PreScore`, and signing see the
-  same default selector within an attempt even if a Service changes mid-attempt, and Services are
-  scanned once per attempt.
+  Service selecting the pods is created or deleted.
 - `InterPodAffinity`: labels are signed only on keys that existing pods' terms use, respecting the
   terms' namespaces.
 - Affinity label key index: after every step of random sequences of cache and snapshot operations,
@@ -1844,11 +1824,10 @@ An earlier version of this KEP took that approach. It was replaced because:
   with cached raw scores for unaffected nodes and runs `NormalizeScore` on the full set. See
   [Alternatives](#alternatives) for the full design.
 - **Faster signing with many Services**: To sign a pod, `PodTopologySpread` looks through the
-  Services in the pod's namespace, once per scheduling attempt. If profiling shows these scans
-  becoming a bottleneck, `Snapshot` could pin immutable per-namespace Service selector records and
-  a value-aware per-namespace revision shared across `PreFilter`, `PreScore`, and signing. A
-  keys-only index would not be enough, because it would race with the live lister reads in
-  `PreScore`.
+  Services in the pod's namespace. If profiling shows these scans becoming a bottleneck,
+  `Snapshot` could pin immutable per-namespace Service selector records and a value-aware
+  per-namespace revision shared across `PreFilter`, `PreScore`, and signing. A keys-only index would
+  not be enough, because it would race with the live lister reads in `PreScore`.
 
 ## Infrastructure Needed (Optional)
 
