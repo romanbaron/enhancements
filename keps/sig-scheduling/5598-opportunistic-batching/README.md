@@ -569,17 +569,17 @@ type PreScoreExtensions interface {
 }
 ```
 
-**Where the state lives.** The batch keeps a cloned `CycleState` from pod 1 solely to carry and
-update `PreScore` state for plugins that implement `PreScoreExtensions`. After each placement, those
-plugins update that copy in place and score against it. All other plugins run `PreScore` and `Score`
-as usual on a separate `CycleState` for the current pod.
+**Where the state lives.** The batch keeps a cloned `CycleState` from the first pod solely to carry
+and update `PreScore` state for plugins that implement `PreScoreExtensions`. After each placement,
+those plugins update that copy in place and score against it. All other plugins run `PreScore` and
+`Score` as usual on a separate `CycleState` for the current pod.
 
 `PreScoreExtensions` plugins must follow two contracts:
 
 - Any `StateData` that `AddPodToPreScoreState` mutates must deep-copy its mutable fields in
-  `Clone()`, so that `AddPodToPreScoreState` never mutates pod 1's live `CycleState`.
+  `Clone()`, so that `AddPodToPreScoreState` never mutates the first pod's live `CycleState`.
 - `Score` and `NormalizeScore` must not read `PreFilter` or `Filter` state, because the batch's
-  cloned `CycleState` holds pod 1's, not the current pod's.
+  cloned `CycleState` holds the first pod's, not the current pod's.
 
 **Skipped plugins.** A plugin whose initial `PreScore` returned `Skip` is not updated and stays
 skipped for the whole batch.
