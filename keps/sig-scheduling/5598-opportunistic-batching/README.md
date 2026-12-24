@@ -550,11 +550,9 @@ Scoring needs those counts to include the earlier batch pods. Recounting matchin
 cluster for every pod would work, but it is an O(N) pass per pod, which is the cost that batching
 removes. Instead, the batch keeps the counts and updates them as pods are placed.
 
-To do this, plugins can implement an internal `PreScoreExtensions` interface, modeled on
-`PreFilterExtensions`, that updates their `PreScore` state in O(1) per placement. It stays internal
-to avoid locking in a public API ahead of a future `Rescore` extension point. Its method is named
-`AddPodToPreScoreState` rather than `AddPod`, to avoid a name collision with `PreFilterExtensions`
-on plugins that implement both.
+To do this, plugins can update their `PreScore` state incrementally, in O(1) per placement, through
+an internal extension point. It stays internal so that this KEP doesn't lock in a public API ahead
+of a future `Rescore` extension point.
 
 ```go
 // PreScoreExtensions is implemented by plugins whose PreScore state can be updated incrementally
@@ -576,7 +574,8 @@ information stays current without touching any pod's live state:
 
 - When the batch is created, the copy is made without the attempt's cached cluster-state signature
   and updated with pod 1's placement.
-- Plugins implementing `PreScoreExtensions` are updated and scored against the batch's copy.
+- Plugins that keep their scoring information up to date are updated and scored against the
+  batch's copy.
 - All other plugins run `PreScore` and are scored against a separate copy of the current pod's
   `CycleState`.
 
@@ -602,8 +601,8 @@ when results are stored, before the pod is assumed, reserved, and bound. If a pl
 back synchronously, or a `PodGroup` placement is switched, reverted, or fails binding preparation,
 the batch is discarded before it is reused. `PodGroup` paths flush it explicitly, and for a single
 pod the batch checks that the previous pod is still on its chosen node in the snapshot. Dropping
-the batch discards its copy of the state and its incremental counts together, so
-`PreScoreExtensions` only ever adds pods and needs no `RemovePod` method.
+the batch discards its copy of the state and its incremental counts together, so the updates only
+ever add pods and never need to be undone.
 
 Failures that happen later and asynchronously, such as a failed `Bind` in the background after a
 later pod has already advanced the batch, are not undone right away. They can linger in the scoring
