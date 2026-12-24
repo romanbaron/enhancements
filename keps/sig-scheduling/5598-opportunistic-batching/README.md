@@ -562,7 +562,7 @@ type PreScoreExtensions interface {
 	// AddPodToPreScoreState is called when a batch pod was assigned to nodeInfo's node, including
 	// the pod that created the batch. It updates the plugin's PreScore state in state, the batch's
 	// CycleState, and reports whether the placement changed the plugin's scores on nodes other
-	// than nodeInfo's. A non-success status, including Skip, flushes the batch.
+	// than nodeInfo's. A non-success status flushes the batch.
 	AddPodToPreScoreState(
 		ctx context.Context, state fwk.CycleState, placedPod *v1.Pod, nodeInfo fwk.NodeInfo,
 	) (rescoreOtherNodes bool, status *fwk.Status)
@@ -586,9 +586,8 @@ information stays current without touching any pod's live state:
 - `Score` and `NormalizeScore` must not read `PreFilter` or `Filter` state, because the batch's
   cloned `CycleState` holds pod 1's, not the current pod's.
 
-**Skip and errors.** If a plugin's initial `PreScore` returned `Skip`, `AddPodToPreScoreState` is
-not called on it and it stays skipped for the whole batch. Any non-success status from
-`AddPodToPreScoreState`, including `Skip`, flushes the batch.
+**Skipped plugins.** A plugin whose initial `PreScore` returned `Skip` is not updated and stays
+skipped for the whole batch.
 
 **Deferred rescoring.** A placement is applied when the pod's results are stored, before the next
 pod is evaluated. Each plugin reports whether other nodes need rescoring, and the batch remembers
