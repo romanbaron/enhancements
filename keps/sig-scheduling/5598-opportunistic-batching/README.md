@@ -569,15 +569,10 @@ type PreScoreExtensions interface {
 }
 ```
 
-**Where the state lives.** The batch keeps its own copy of pod 1's `CycleState`, so scoring
-information stays current without touching any pod's live state:
-
-- When the batch is created, the copy is made without the attempt's cached cluster-state signature
-  and updated with pod 1's placement.
-- Plugins that keep their scoring information up to date are updated and scored against the
-  batch's copy.
-- All other plugins run `PreScore` and are scored against a separate copy of the current pod's
-  `CycleState`.
+**Where the state lives.** The batch keeps a cloned `CycleState` from pod 1 solely to carry and
+update `PreScore` state for plugins that implement `PreScoreExtensions`. After each placement, those
+plugins update that copy in place and score against it. All other plugins run `PreScore` and `Score`
+as usual on a separate `CycleState` for the current pod.
 
 `PreScoreExtensions` plugins must follow two contracts:
 
